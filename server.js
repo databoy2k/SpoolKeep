@@ -1716,6 +1716,90 @@ app.put('/api/print-files/:id/last-printed', async (req, res) => {
   }
 });
 
+// HueForge Filament Library Export
+// -------------------------------------------------------------------------
+// HueForge (https://thehueforge.com) consumes filament libraries as a JSON
+// document ({ "Filaments": [...] }) and can subscribe to a remote "community
+// source" by manifest URL (Filaments -> Manage Community Sources). We expose
+// both: a static library.json for one-shot import, and a manifest.json that
+// points HueForge at that same library for live, auto-refreshing sync.
+
+// Derive a stable, HueForge-formatted UUID ({8-4-4-4-12}) from a spool id so
+// the same spool always maps to the same filament entry across refreshes.
+function spoolToHueForgeUuid(id) {
+  const h = crypto.createHash('md5').update(String(id)).digest('hex');
+  return `{${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}}`;
+}
+
+function spoolToHueForge(spool) {
+  const type  = spool.type || 'PLA';
+  const brand = spool.brand || 'Generic';
+  const raw   = spool.colourHex || spool.colorHex || '#7f8c8d';
+  const hex   = raw.startsWith('#') ? raw : `#${raw}`;
+  const hasTd = spool.td !== undefined && spool.td !== null && spool.td !== '';
+  return {
+    // HueForge's "Brand" is the vendor + material line (e.g. "Polymaker PLA").
+    Brand: `${brand} ${type}`.trim(),
+    Color: hex,
+    Name: spool.name || `${type}`,
+    Owned: spool.stock !== undefined ? spool.stock > 0 : true,
+    // Transmissivity is HueForge's term for TD (Transmission Distance). Default
+    // to 10.0 (HueForge's own default) when the spool has no measured value.
+    Transmissivity: hasTd ? Number(spool.td) : 10.0,
+    Type: type,
+    uuid: spoolToHueForgeUuid(spool.id),
+  };
+}
+
+// Build the library document as a stable string. The manifest's SHA256 must
+// match the served bytes exactly, so both endpoints serialize the same way
+// (2-space indent, LF newlines — matching generate_manifest.py's hashing).
+async function buildHueForgeLibraryString() {
+  const spools = await fs.readJson(DB_FILE);
+  const library = { Filaments: spools.map(spoolToHueForge) };
+  return JSON.stringify(library, null, 2);
+}
+
+app.get('/hueforge/library.json', async (req, res) => {
+  try {
+    const body = await buildHueForgeLibraryString();
+    res.type('application/json');
+    if (req.query.download !== undefined) {
+      res.setHeader('Content-Disposition', 'attachment; filename="spoolkeep-hueforge.json"');
+    }
+    res.send(body);
+  } catch (error) {
+    logMsg('ERROR', 'Failed to build HueForge library', error);
+    res.status(500).json({ error: 'Failed to build HueForge library' });
+  }
+});
+
+app.get('/hueforge/manifest.json', async (req, res) => {
+  try {
+    const body = await buildHueForgeLibraryString();
+    const sha256 = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+    const count = JSON.parse(body).Filaments.length;
+    const base = `${req.protocol}://${req.get('host')}`;
+    const manifest = {
+      source_name: 'SpoolKeep',
+      libraries: [
+        {
+          name: 'spoolkeep',
+          filename: 'library.json',
+          category: 'community',
+          url: `${base}/hueforge/library.json`,
+          sha256,
+          filament_count: count,
+        },
+      ],
+    };
+    res.type('application/json').send(JSON.stringify(manifest, null, 2));
+  } catch (error) {
+    logMsg('ERROR', 'Failed to build HueForge manifest', error);
+    res.status(500).json({ error: 'Failed to build HueForge manifest' });
+  }
+});
+
 app.use((req, res, next) => {
   if (req.path === '/sw.js') {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');

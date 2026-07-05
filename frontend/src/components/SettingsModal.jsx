@@ -1,5 +1,5 @@
 /* global __APP_VERSION__ */
-import { Settings, X, AlertCircle, Layers } from 'lucide-react';
+import { Settings, X, AlertCircle, Layers, Palette, Download, Copy } from 'lucide-react';
 
 function fmtBytes(bytes) {
   if (!bytes) return '0 B';
@@ -165,6 +165,50 @@ export default function SettingsModal({
               <Layers size={15} />
               Filament Export Details
             </button>
+          </div>
+
+          {/* HueForge Export */}
+          <div style={{ borderTop: '1px solid var(--md-sys-color-outline-variant)', paddingTop: '1.25rem', marginTop: '1.5rem' }}>
+            <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '0.5rem' }}>HueForge Export</h3>
+            <p style={{ fontSize: '0.78rem', color: 'var(--md-sys-color-outline)', marginBottom: '0.75rem', lineHeight: '1.5' }}>
+              Export your spools as a HueForge filament library. Download a JSON file for a one-time import, or subscribe HueForge to the live manifest URL (Filaments → Manage Community Sources) so it auto-refreshes as your inventory changes.
+            </p>
+            <a
+              href="/hueforge/library.json?download"
+              className="btn btn-secondary"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', textDecoration: 'none' }}
+            >
+              <Download size={15} />
+              Download Library JSON
+            </a>
+            <div style={{ marginTop: '0.75rem' }}>
+              <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', marginBottom: '0.35rem' }}>
+                <Palette size={14} />
+                Live Community Source URL
+              </label>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <input
+                  type="text"
+                  className="form-input"
+                  readOnly
+                  value={`${window.location.origin}/hueforge/manifest.json`}
+                  onFocus={(e) => e.target.select()}
+                  style={{ fontFamily: 'monospace', fontSize: '0.75rem' }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', flexShrink: 0 }}
+                  onClick={() => navigator.clipboard?.writeText(`${window.location.origin}/hueforge/manifest.json`)}
+                >
+                  <Copy size={14} />
+                  Copy
+                </button>
+              </div>
+              <p style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)', marginTop: '0.3rem' }}>
+                HueForge must be able to reach this address — use SpoolKeep's LAN IP or a public tunnel, not localhost, when adding it on another machine.
+              </p>
+            </div>
           </div>
 
           {/* Google Gemini API Key */}
