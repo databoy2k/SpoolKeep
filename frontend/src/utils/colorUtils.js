@@ -124,6 +124,25 @@ export const blendHex = (hexes, weights) => {
   return `#${enc(lr)}${enc(lg)}${enc(lb)}`;
 };
 
+// Sample `count` colours along a palette, blending each pair in linear light.
+// A bare CSS linear-gradient interpolates its midpoints in sRGB, which darkens
+// and greys the transition; feeding these pre-blended stops back into a gradient
+// reproduces the true pigment blend between filaments (the HueForge premise).
+// Returns [] for no input, or the single colour for a one-filament palette.
+export const blendSamples = (hexes, count = 12) => {
+  const clean = (hexes || []).map(normalizeHex).filter(Boolean);
+  if (clean.length <= 1) return clean;
+  const segments = clean.length - 1;
+  const out = [];
+  for (let i = 0; i < count; i++) {
+    const pos = (i / (count - 1)) * segments;        // 0 .. segments
+    const seg = Math.min(Math.floor(pos), segments - 1);
+    const t = pos - seg;                             // 0 .. 1 within the segment
+    out.push(blendHex([clean[seg], clean[seg + 1]], [1 - t, t]));
+  }
+  return out;
+};
+
 // Human-readable name for an arbitrary colour: perceptually nearest reference
 // swatch. Falls back to 'Generic' only when the input can't be parsed at all.
 export const getColorNameFromHex = (hex) => {

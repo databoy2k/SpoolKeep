@@ -3,7 +3,7 @@ import {
   X, Download, RotateCw, RefreshCw, Sparkles,
   ExternalLink, Pencil, Trash2, ChevronDown, ChevronUp, Plus
 } from 'lucide-react';
-import { getColorNameFromHex, getColourFamily, colourDistance, OKLAB_MISMATCH_WARN } from '../utils/colorUtils';
+import { getColorNameFromHex, getColourFamily, colourDistance, blendSamples, OKLAB_MISMATCH_WARN } from '../utils/colorUtils';
 
 function SlotCard({ fil, spools, onChange }) {
   const matchedSpool = fil.matchedSpoolId ? spools.find(s => s.id === fil.matchedSpoolId) : null;
@@ -130,6 +130,29 @@ function SlotSwatches({ filaments }) {
           }}
         />
       ))}
+    </div>
+  );
+}
+
+// Gamma-correct blend preview: the transition achievable by layering this
+// palette's filaments in order. Stops are pre-blended in linear light so the
+// midpoints are true pigment mixes, not the muddy sRGB interpolation a plain
+// CSS gradient would give.
+function BlendStrip({ filaments }) {
+  const hexes = filaments.map(f => f.colorHex);
+  const samples = blendSamples(hexes, 16);
+  if (samples.length < 2) return null;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.2rem' }}>
+      <span style={{ fontSize: '0.65rem', color: 'var(--md-sys-color-outline)' }}>Blend preview</span>
+      <div
+        title="Gamma-correct blend of this palette's filaments"
+        style={{
+          height: '12px', borderRadius: 'var(--md-shape-corner-small)',
+          border: '1px solid var(--md-sys-color-outline-variant)',
+          background: `linear-gradient(to right, ${samples.join(', ')})`
+        }}
+      />
     </div>
   );
 }
@@ -284,6 +307,7 @@ function ColourVersionCard({
             </div>
           ) : cv.filaments?.length > 0 ? (
             <div style={{ paddingTop: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+              {cv.filaments.length >= 2 && <BlendStrip filaments={cv.filaments} />}
               {cv.filaments.map(fil => (
                 <div key={fil.slot} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.8rem' }}>
                   <div style={{
