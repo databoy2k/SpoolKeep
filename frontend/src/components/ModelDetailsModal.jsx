@@ -3,26 +3,16 @@ import {
   X, Download, RotateCw, RefreshCw, Sparkles,
   ExternalLink, Pencil, Trash2, ChevronDown, ChevronUp, Plus
 } from 'lucide-react';
-import { getColorNameFromHex, getColourFamily } from '../utils/colorUtils';
-
-function rgbDistance(hex1, hex2) {
-  const parse = (h) => {
-    const c = (h || '').replace('#', '').padEnd(6, '0');
-    return [parseInt(c.slice(0,2),16), parseInt(c.slice(2,4),16), parseInt(c.slice(4,6),16)];
-  };
-  const [r1,g1,b1] = parse(hex1);
-  const [r2,g2,b2] = parse(hex2);
-  return Math.sqrt((r1-r2)**2 + (g1-g2)**2 + (b1-b2)**2);
-}
+import { getColorNameFromHex, getColourFamily, colourDistance, OKLAB_MISMATCH_WARN } from '../utils/colorUtils';
 
 function SlotCard({ fil, spools, onChange }) {
   const matchedSpool = fil.matchedSpoolId ? spools.find(s => s.id === fil.matchedSpoolId) : null;
   const spoolColour = matchedSpool ? (matchedSpool.colourHex || matchedSpool.colorHex || fil.colorHex) : fil.colorHex;
-  const showMismatch = matchedSpool && rgbDistance(fil.colorHex, spoolColour) > 60;
+  const showMismatch = matchedSpool && colourDistance(fil.colorHex, spoolColour) > OKLAB_MISMATCH_WARN;
 
   const filType = fil.type.toUpperCase().replace(/\+/g,'');
   const colourOf = s => s.colourHex || s.colorHex || '#7f8c8d';
-  const byColour = (a, b) => rgbDistance(fil.colorHex, colourOf(a)) - rgbDistance(fil.colorHex, colourOf(b));
+  const byColour = (a, b) => colourDistance(fil.colorHex, colourOf(a)) - colourDistance(fil.colorHex, colourOf(b));
 
   const sameType = spools
     .filter(s => s.type.toUpperCase().replace(/\+/g,'') === filType)
@@ -38,7 +28,7 @@ function SlotCard({ fil, spools, onChange }) {
     familyMap[fam].push(s);
   }
   const sortedFamilies = Object.entries(familyMap)
-    .sort(([, a], [, b]) => rgbDistance(fil.colorHex, colourOf(a[0])) - rgbDistance(fil.colorHex, colourOf(b[0])));
+    .sort(([, a], [, b]) => colourDistance(fil.colorHex, colourOf(a[0])) - colourDistance(fil.colorHex, colourOf(b[0])));
 
   return (
     <div style={{
