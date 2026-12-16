@@ -431,6 +431,7 @@ function broadcastTagScanEvent(scanPayload) {
 }
 
 function attachSpoolmanWebSocket(server, logMsg) {
+  const log = typeof logMsg === 'function' ? logMsg : (deps?.logMsg || (() => {}));
   wss = new WebSocketServer({ noServer: true });
 
   const heartbeat = setInterval(() => {
@@ -440,15 +441,16 @@ function attachSpoolmanWebSocket(server, logMsg) {
       ws.ping();
     });
   }, 30000);
+  heartbeat.unref?.();
   wss.on('close', () => clearInterval(heartbeat));
 
   wss.on('connection', (ws, req, sub) => {
     ws.isAlive = true;
     ws._spoolmanSub = sub;
     ws.on('pong', () => { ws.isAlive = true; });
-    logMsg('INFO', `Spoolman WS client connected (${req.url})`);
+    log('INFO', `Spoolman WS client connected (${req.url})`);
     ws.on('close', () => {
-      logMsg('INFO', `Spoolman WS client disconnected (${req.url})`);
+      log('INFO', `Spoolman WS client disconnected (${req.url})`);
     });
   });
 
