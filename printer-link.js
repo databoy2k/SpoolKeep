@@ -183,12 +183,12 @@ function matchSpools(spools, read) {
   };
 }
 
-async function fetchPrinterState() {
+async function fetchPrinterState(timeoutMs = 8000) {
   const base = printerUrl();
   if (!base) throw new Error('No printer URL configured');
   const resp = await deps.axios.get(
     `${base}/printer/objects/query?filament_detect&print_task_config&print_stats&toolhead`,
-    { timeout: 8000 });
+    { timeout: timeoutMs });
   const status = resp.data?.result?.status || {};
   const info = status.filament_detect?.info;
   if (!Array.isArray(info)) throw new Error('Printer did not return filament_detect data');
@@ -780,4 +780,31 @@ function registerPrinterLinkApi(app, options) {
   });
 }
 
-module.exports = { registerPrinterLinkApi, startUnboundCardWatch };
+async function getPrinterLanesSnapshot(spools, { timeoutMs = 2500 } = {}) {
+  if (!deps || !printerUrl()) {
+    return { configured: false, reachable: false, lanes: [] };
+  }
+  try {
+    const { info, ptc, printState, activeExtruder } = await fetchPrinterState(timeoutMs);
+    const list = Array.isArray(spools)
+      ? spools
+      : (deps.spoolsStore ? await deps.spoolsStore.read() : await fs.readJson(deps.dbFile));
+    const lanes = buildLanes(info, ptc, list, { includeEmpty: true });
+    return {
+      configured: true,
+      reachable: true,
+      printState,
+      activeExtruder,
+      lanes,
+    };
+  } catch (error) {
+    return {
+      configured: true,
+      reachable: false,
+      error: error.message || String(error),
+      lanes: [],
+    };
+  }
+}
+
+module.exports = { registerPrinterLinkApi, startUnboundCardWatch, getPrinterLanesSnapshot };

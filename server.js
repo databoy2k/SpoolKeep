@@ -1824,11 +1824,16 @@ app.get('/api/orca/presets', async (req, res) => {
       });
     }
 
+    const printer = req.query.includePrinter === '0'
+      ? null
+      : await printerLink.getPrinterLanesSnapshot(spools, { timeoutMs: 2500 });
+
     res.json({
       manifestVersion: 1,
       generatedAt: new Date().toISOString(),
       count: presets.length,
       presets,
+      printer,
     });
   } catch (error) {
     logMsg('ERROR', 'Error building Orca presets manifest', error);
