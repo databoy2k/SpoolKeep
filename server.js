@@ -35,6 +35,59 @@ const storage = multer.diskStorage({
 });
 const upload = multer({ storage, limits: { fileSize: 500 * 1024 * 1024 } }); // 500MB file size limit
 
+// ---------------------------------------------------------------------------
+// Colour maths (server mirror of frontend/src/utils/colorUtils.js).
+//
+// Matching runs in OKLab, a perceptually uniform space, so equal numeric
+// distances read as equal colour differences to the eye — plain sRGB Euclidean
+// over-weights green and mis-ranks dark colours, which was causing the matcher
+// to miss obvious spools. Kept in sync with the frontend copy by hand; the two
+// runtimes (CommonJS backend, ESM frontend) don't share a module.
+// ---------------------------------------------------------------------------
+// L is down-weighted because pure OKLab over-weights lightness at the dark end,
+// which stops black matching near-black. See frontend colorUtils.js for the full
+// rationale — the two copies must stay in sync.
+const LIGHTNESS_WEIGHT = 0.65;
+const OKLAB_MATCH_TOLERANCE = 0.18; // accept an auto-match below this ΔE
+
+// Coerce anything hex-shaped into canonical `#rrggbb`, or null. Handles missing
+// '#', `#rgb` shorthand, and 8-digit `#rrggbbaa` (alpha dropped).
+function normalizeHex(input) {
+  if (typeof input !== 'string') return null;
+  let h = input.trim().toLowerCase();
+  if (!h) return null;
+  if (h[0] !== '#') h = '#' + h;
+  if (/^#[0-9a-f]{8}$/.test(h)) h = h.slice(0, 7);
+  if (/^#[0-9a-f]{3}$/.test(h)) h = '#' + h[1] + h[1] + h[2] + h[2] + h[3] + h[3];
+  return /^#[0-9a-f]{6}$/.test(h) ? h : null;
+}
+
+function hexToOklab(hex) {
+  const h = normalizeHex(hex);
+  if (!h) return null;
+  const comp = (v) => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4));
+  const r = comp(parseInt(h.slice(1, 3), 16) / 255);
+  const g = comp(parseInt(h.slice(3, 5), 16) / 255);
+  const b = comp(parseInt(h.slice(5, 7), 16) / 255);
+  const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+  const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+  const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+  return {
+    L: 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+    a: 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+    b: 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+  };
+}
+
+// Perceptual distance (OKLab ΔE); Infinity if either colour is unparseable so a
+// bad value never wins a "closest" contest.
+function colourDistance(hex1, hex2) {
+  const a = hexToOklab(hex1);
+  const b = hexToOklab(hex2);
+  if (!a || !b) return Infinity;
+  return Math.sqrt((LIGHTNESS_WEIGHT * (a.L - b.L)) ** 2 + (a.a - b.a) ** 2 + (a.b - b.b) ** 2);
+}
+
 // Log to both console and file
 function logMsg(level, message, error = null) {
   const timestamp = new Date().toISOString();
@@ -917,7 +970,9 @@ async function apply3MFColourPatch(zip, cv, spoolsDb) {
   const modelEntry = zip.getEntry('3D/3dmodel.model');
   if (modelEntry) {
     const $ = cheerio.load(modelEntry.getData().toString('utf8'), { xmlMode: true });
-    const colourValues = cv.filaments.map(f => f.colorHex.replace('#', '')).join(';');
+    // 3dmodel.model metadata wants bare 6-digit hex (no '#'); normalize first so
+    // shorthand/alpha values from the picker or RFID tags don't leak through.
+    const colourValues = cv.filaments.map(f => (normalizeHex(f.colorHex) || '#7f8c8d').slice(1)).join(';');
     const typeValues   = cv.filaments.map(f => f.type).join(';');
     let colourFound = false, typeFound = false;
     $('metadata').each((_, elem) => {
@@ -954,7 +1009,7 @@ async function apply3MFColourPatch(zip, cv, spoolsDb) {
 
       for (const fil of cv.filaments) {
         const spool = fil.matchedSpoolId ? spoolsDb.find(s => s.id === fil.matchedSpoolId) : null;
-        const hex   = fil.colorHex.startsWith('#') ? fil.colorHex : `#${fil.colorHex}`;
+        const hex   = normalizeHex(fil.colorHex) || '#7f8c8d';
         const type  = spool?.type  || fil.type  || 'PLA';
         const brand = spool?.brand || fil.brand || 'Generic';
         const spoolName  = spool?.name || fil.name || `Generic ${type}`;
@@ -1002,6 +1057,23 @@ async function apply3MFColourPatch(zip, cv, spoolsDb) {
   return zip;
 }
 
+// Split a slicer's aligned list (colours, types, names) into trimmed parts.
+// Different slicers use different separators: OrcaSlicer/Bambu use ';',
+// PrusaSlicer uses ','. Prefer ';' when present, otherwise fall back to ','.
+function splitAligned(s) {
+  if (s == null) return [];
+  const str = String(s);
+  const parts = str.includes(';') ? str.split(';')
+    : (str.split(',').length > 1 ? str.split(',') : [str]);
+  return parts.map(x => x.trim());
+}
+
+// First present key from a list of aliases (case-insensitive spelling variants).
+function firstDefined(obj, keys) {
+  for (const k of keys) if (obj[k] != null) return obj[k];
+  return undefined;
+}
+
 async function extractFilamentsFrom3MF(filePath) {
   const filaments = [];
   try {
@@ -1011,31 +1083,32 @@ async function extractFilamentsFrom3MF(filePath) {
     const modelEntry = entries.find(e => e.entryName === '3D/3dmodel.model');
     if (modelEntry) {
       const $ = cheerio.load(modelEntry.getData().toString('utf8'), { xmlMode: true });
-      let colorsText = '', typesText = '';
+      // Accept both British/American spellings and the extruder_* aliases some
+      // slicers emit — otherwise a valid multi-colour file reads as empty.
+      const meta = {};
       $('metadata').each((_, elem) => {
         const n = ($(elem).attr('name') || '').toLowerCase();
-        if (n === 'filament_colour' || n === 'filament_color') colorsText = $(elem).text() || $(elem).attr('value') || '';
-        else if (n === 'filament_type') typesText = $(elem).text() || $(elem).attr('value') || '';
+        meta[n] = $(elem).text() || $(elem).attr('value') || '';
       });
+      const colorsText = firstDefined(meta, ['filament_colour', 'filament_color', 'extruder_colour', 'extruder_color']) || '';
+      const typesText  = firstDefined(meta, ['filament_type']) || '';
       if (colorsText) {
-        const colors = colorsText.split(';').map(c => c.trim());
-        const types  = typesText ? typesText.split(';').map(t => t.trim()) : [];
-        for (let i = 0; i < colors.length; i++) filaments.push({ colorHex: colors[i] || '#7f8c8d', type: types[i] || 'PLA' });
+        const colors = splitAligned(colorsText);
+        const types  = splitAligned(typesText);
+        for (let i = 0; i < colors.length; i++) {
+          filaments.push({ colorHex: normalizeHex(colors[i]) || '#7f8c8d', type: types[i] || 'PLA' });
+        }
       }
       if (filaments.length === 0) {
         $('color, m\\:color').each((i, elem) => {
-          let hex = $(elem).attr('color') || '';
-          if (!hex.startsWith('#')) hex = '#' + hex;
-          if (hex.length === 9) hex = hex.slice(0, 7);
-          if (hex.length === 7) filaments.push({ colorHex: hex, type: 'PLA', role: $(elem).attr('name') || `Color ${i + 1}` });
+          const hex = normalizeHex($(elem).attr('color'));
+          if (hex) filaments.push({ colorHex: hex, type: 'PLA', role: $(elem).attr('name') || `Color ${i + 1}` });
         });
       }
       if (filaments.length === 0) {
         $('base, m\\:base').each((i, elem) => {
-          let hex = $(elem).attr('displaycolor') || $(elem).attr('color') || '';
-          if (!hex.startsWith('#')) hex = '#' + hex;
-          if (hex.length === 9) hex = hex.slice(0, 7);
-          if (hex.length === 7) filaments.push({ colorHex: hex, type: 'PLA', role: $(elem).attr('name') || `Material ${i + 1}` });
+          const hex = normalizeHex($(elem).attr('displaycolor') || $(elem).attr('color'));
+          if (hex) filaments.push({ colorHex: hex, type: 'PLA', role: $(elem).attr('name') || `Material ${i + 1}` });
         });
       }
     }
@@ -1050,7 +1123,7 @@ async function extractFilamentsFrom3MF(filePath) {
           const names  = config.filament_settings_id || config.filament_preset_name;
           if (Array.isArray(colors)) {
             for (let i = 0; i < colors.length; i++) {
-              if (colors[i]) filaments.push({ colorHex: colors[i], type: (types && types[i]) || 'PLA', role: (names && names[i]) || '' });
+              if (colors[i]) filaments.push({ colorHex: normalizeHex(colors[i]) || '#7f8c8d', type: (types && types[i]) || 'PLA', role: (names && names[i]) || '' });
             }
           }
         } catch (err) {
@@ -1064,25 +1137,24 @@ async function extractFilamentsFrom3MF(filePath) {
         const n = entry.entryName.toLowerCase();
         if (n.endsWith('.config') || n.endsWith('.ini') || n.endsWith('.gcode')) {
           const text = entry.getData().toString('utf8');
-          const cm = text.match(/filament_colou?r\s*=\s*([^\r\n]+)/);
-          const tm = text.match(/filament_type\s*=\s*([^\r\n]+)/);
+          const cm = text.match(/(?:filament|extruder)_colou?r\s*=\s*([^\r\n]+)/i);
+          const tm = text.match(/filament_type\s*=\s*([^\r\n]+)/i);
           if (cm) {
-            const colors = cm[1].split(';').map(c => c.trim());
-            const types  = tm ? tm[1].split(';').map(t => t.trim()) : [];
-            for (let i = 0; i < colors.length; i++) filaments.push({ colorHex: colors[i] || '#7f8c8d', type: types[i] || 'PLA' });
+            const colors = splitAligned(cm[1]);
+            const types  = tm ? splitAligned(tm[1]) : [];
+            for (let i = 0; i < colors.length; i++) {
+              filaments.push({ colorHex: normalizeHex(colors[i]) || '#7f8c8d', type: types[i] || 'PLA' });
+            }
             break;
           }
         }
       }
     }
 
-    const seen = new Set();
-    const unique = filaments.filter(f => {
-      const k = `${f.colorHex.toLowerCase()}_${(f.type || 'PLA').toLowerCase()}`;
-      return seen.has(k) ? false : (seen.add(k), true);
-    });
-    filaments.length = 0;
-    filaments.push(...unique);
+    // NOTE: deliberately NOT de-duplicating. Each entry is one physical palette
+    // slot; the model geometry paints faces by slot INDEX. Two slots can share a
+    // colour (e.g. same black loaded twice) yet be distinct assignable slots, and
+    // collapsing them would shift every later index and mis-map the geometry.
 
   } catch (err) {
     logMsg('WARNING', 'Error extracting filaments from 3MF ZIP', err);
@@ -1095,31 +1167,19 @@ async function matchFilamentToInventory(colorHex, type) {
     const spools = await fs.readJson(DB_FILE);
     if (!spools?.length) return null;
 
-    let hex = colorHex.replace('#', '');
-    if (hex.length === 3) hex = hex[0]+hex[0]+hex[1]+hex[1]+hex[2]+hex[2];
-    if (hex.length !== 6) return null;
-
-    const r1 = parseInt(hex.slice(0,2), 16);
-    const g1 = parseInt(hex.slice(2,4), 16);
-    const b1 = parseInt(hex.slice(4,6), 16);
+    if (!normalizeHex(colorHex)) return null;
 
     let bestSpool = null;
-    let minDistance = 255 * 3;
+    let minDistance = Infinity;
     const targetType = (type || 'PLA').toUpperCase().replace(/\+/g, '');
 
     for (const spool of spools) {
       if ((spool.type || 'PLA').toUpperCase().replace(/\+/g, '') !== targetType) continue;
-      let sHex = (spool.colourHex || spool.colorHex || '').replace('#', '');
-      if (sHex.length === 3) sHex = sHex[0]+sHex[0]+sHex[1]+sHex[1]+sHex[2]+sHex[2];
-      if (sHex.length !== 6) continue;
-      const r2 = parseInt(sHex.slice(0,2), 16);
-      const g2 = parseInt(sHex.slice(2,4), 16);
-      const b2 = parseInt(sHex.slice(4,6), 16);
-      const distance = Math.sqrt((r1-r2)**2 + (g1-g2)**2 + (b1-b2)**2);
+      const distance = colourDistance(colorHex, spool.colourHex || spool.colorHex);
       if (distance < minDistance) { minDistance = distance; bestSpool = spool; }
     }
 
-    if (bestSpool && minDistance < 60) {
+    if (bestSpool && minDistance < OKLAB_MATCH_TOLERANCE) {
       return { id: bestSpool.id, name: bestSpool.name, brand: bestSpool.brand, type: bestSpool.type, colourHex: bestSpool.colourHex };
     }
   } catch (error) {
@@ -1139,31 +1199,13 @@ function getGenericColorName(hex) {
     'olive': '#55efc4'
   };
 
-  let hexClean = hex.replace('#', '').toLowerCase();
-  if (hexClean.length === 3) {
-    hexClean = hexClean[0] + hexClean[0] + hexClean[1] + hexClean[1] + hexClean[2] + hexClean[2];
-  }
-  if (hexClean.length !== 6) return 'Generic';
-
-  const r1 = parseInt(hexClean.slice(0, 2), 16);
-  const g1 = parseInt(hexClean.slice(2, 4), 16);
-  const b1 = parseInt(hexClean.slice(4, 6), 16);
+  if (!normalizeHex(hex)) return 'Generic';
 
   let closestName = 'Generic';
-  let minDistance = 255 * 3;
+  let minDistance = Infinity;
 
   for (const [name, targetHex] of Object.entries(colourMap)) {
-    const tHex = targetHex.replace('#', '');
-    const r2 = parseInt(tHex.slice(0, 2), 16);
-    const g2 = parseInt(tHex.slice(2, 4), 16);
-    const b2 = parseInt(tHex.slice(4, 6), 16);
-
-    const distance = Math.sqrt(
-      Math.pow(r1 - r2, 2) +
-      Math.pow(g1 - g2, 2) +
-      Math.pow(b1 - b2, 2)
-    );
-
+    const distance = colourDistance(hex, targetHex);
     if (distance < minDistance) {
       minDistance = distance;
       closestName = name.charAt(0).toUpperCase() + name.slice(1);
@@ -1499,7 +1541,7 @@ app.get('/api/print-files/:id/colour-versions/:cvId/orca-export', async (req, re
         brand: fil.brand,
         name: fil.name,
         type: fil.type,
-        colourHex: fil.colorHex,
+        colourHex: normalizeHex(fil.colorHex) || '#ffffff',
         minTemp: fil.minTemp,
         maxTemp: fil.maxTemp,
         bedMaxTemp: fil.bedMaxTemp,
@@ -1507,7 +1549,6 @@ app.get('/api/print-files/:id/colour-versions/:cvId/orca-export', async (req, re
       preset.name = presetName;
       preset.filament_settings_id = [presetName];
       preset.is_custom_defined = '1';
-
       const filename = presetName.replace(/[/\\:*?"<>|]/g, '_') + '.json';
       zip.addFile(filename, Buffer.from(JSON.stringify(preset, null, 2)));
       slotLines.push(`  Slot ${fil.slot}: ${fil.brand} ${fil.name} (${fil.type}) — ${fil.colorHex}`);
@@ -1942,6 +1983,90 @@ app.put('/api/print-files/:id/last-printed', async (req, res) => {
     res.json(model);
   } catch (error) {
     res.status(500).json({ error: 'Failed to update last printed date' });
+  }
+});
+
+// HueForge Filament Library Export
+// -------------------------------------------------------------------------
+// HueForge (https://thehueforge.com) consumes filament libraries as a JSON
+// document ({ "Filaments": [...] }) and can subscribe to a remote "community
+// source" by manifest URL (Filaments -> Manage Community Sources). We expose
+// both: a static library.json for one-shot import, and a manifest.json that
+// points HueForge at that same library for live, auto-refreshing sync.
+
+// Derive a stable, HueForge-formatted UUID ({8-4-4-4-12}) from a spool id so
+// the same spool always maps to the same filament entry across refreshes.
+function spoolToHueForgeUuid(id) {
+  const h = crypto.createHash('md5').update(String(id)).digest('hex');
+  return `{${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}}`;
+}
+
+function spoolToHueForge(spool) {
+  const type  = spool.type || 'PLA';
+  const brand = spool.brand || 'Generic';
+  const raw   = spool.colourHex || spool.colorHex || '#7f8c8d';
+  const hex   = raw.startsWith('#') ? raw : `#${raw}`;
+  const hasTd = spool.td !== undefined && spool.td !== null && spool.td !== '';
+  return {
+    // HueForge's "Brand" is the vendor + material line (e.g. "Polymaker PLA").
+    Brand: `${brand} ${type}`.trim(),
+    Color: hex,
+    Name: spool.name || `${type}`,
+    Owned: spool.stock !== undefined ? spool.stock > 0 : true,
+    // Transmissivity is HueForge's term for TD (Transmission Distance). Default
+    // to 10.0 (HueForge's own default) when the spool has no measured value.
+    Transmissivity: hasTd ? Number(spool.td) : 10.0,
+    Type: type,
+    uuid: spoolToHueForgeUuid(spool.id),
+  };
+}
+
+// Build the library document as a stable string. The manifest's SHA256 must
+// match the served bytes exactly, so both endpoints serialize the same way
+// (2-space indent, LF newlines — matching generate_manifest.py's hashing).
+async function buildHueForgeLibraryString() {
+  const spools = await fs.readJson(DB_FILE);
+  const library = { Filaments: spools.map(spoolToHueForge) };
+  return JSON.stringify(library, null, 2);
+}
+
+app.get('/hueforge/library.json', async (req, res) => {
+  try {
+    const body = await buildHueForgeLibraryString();
+    res.type('application/json');
+    if (req.query.download !== undefined) {
+      res.setHeader('Content-Disposition', 'attachment; filename="spoolkeep-hueforge.json"');
+    }
+    res.send(body);
+  } catch (error) {
+    logMsg('ERROR', 'Failed to build HueForge library', error);
+    res.status(500).json({ error: 'Failed to build HueForge library' });
+  }
+});
+
+app.get('/hueforge/manifest.json', async (req, res) => {
+  try {
+    const body = await buildHueForgeLibraryString();
+    const sha256 = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+    const count = JSON.parse(body).Filaments.length;
+    const base = `${req.protocol}://${req.get('host')}`;
+    const manifest = {
+      source_name: 'SpoolKeep',
+      libraries: [
+        {
+          name: 'spoolkeep',
+          filename: 'library.json',
+          category: 'community',
+          url: `${base}/hueforge/library.json`,
+          sha256,
+          filament_count: count,
+        },
+      ],
+    };
+    res.type('application/json').send(JSON.stringify(manifest, null, 2));
+  } catch (error) {
+    logMsg('ERROR', 'Failed to build HueForge manifest', error);
+    res.status(500).json({ error: 'Failed to build HueForge manifest' });
   }
 });
 

@@ -1,5 +1,6 @@
 /* global __APP_VERSION__ */
-import { Settings, X, AlertCircle, ChevronRight, Link2 } from 'lucide-react';
+import { useState } from 'react';
+import { Settings, X, AlertCircle, ChevronRight, Link2, Palette, Download, Copy, Check } from 'lucide-react';
 
 function fmtBytes(bytes) {
   if (!bytes) return '0 B';
@@ -37,7 +38,21 @@ export default function SettingsModal({
   dataFolderSize = 0,
   onOpenFilamentDefaults
 }) {
+  const [hfCopied, setHfCopied] = useState(false);
+
   if (!isOpen) return null;
+
+  const hueforgeManifestUrl = `${window.location.origin}/hueforge/manifest.json`;
+  const copyHueforgeUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(hueforgeManifestUrl);
+      setHfCopied(true);
+      setTimeout(() => setHfCopied(false), 2000);
+    } catch {
+      // Clipboard blocked (non-HTTPS / permissions) — fall back to selecting the field.
+      document.getElementById('hf-manifest-url')?.select();
+    }
+  };
 
   const totalSpools = spools.length;
   const rfidLinkedCount = spools.filter(s => s.rfidLinked).length;
@@ -231,6 +246,64 @@ export default function SettingsModal({
               </div>
               <ChevronRight size={18} style={{ flexShrink: 0, color: 'var(--md-sys-color-outline)' }} />
             </button>
+          </div>
+
+          {/* HueForge Export */}
+          <div style={{ borderTop: '1px solid var(--md-sys-color-outline-variant)', paddingTop: '1.25rem', marginTop: '1.5rem' }}>
+            <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '0.5rem' }}>HueForge Export</h3>
+            <p style={{ fontSize: '0.78rem', color: 'var(--md-sys-color-outline)', marginBottom: '0.75rem', lineHeight: '1.5' }}>
+              Export your spools as a HueForge filament library. Download a JSON file for a one-time import, or subscribe HueForge to the live manifest URL (Filaments → Manage Community Sources) so it auto-refreshes as your inventory changes.
+            </p>
+            {/* Primary path: one-click copy the live source URL */}
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', width: '100%', justifyContent: 'center' }}
+              onClick={copyHueforgeUrl}
+            >
+              {hfCopied ? <Check size={15} /> : <Palette size={15} />}
+              {hfCopied ? 'Copied — paste into HueForge' : 'Copy HueForge Source URL'}
+            </button>
+            <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem', alignItems: 'center' }}>
+              <input
+                id="hf-manifest-url"
+                type="text"
+                className="form-input"
+                readOnly
+                value={hueforgeManifestUrl}
+                onFocus={(e) => e.target.select()}
+                style={{ fontFamily: 'monospace', fontSize: '0.72rem' }}
+              />
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', flexShrink: 0 }}
+                onClick={copyHueforgeUrl}
+                aria-label="Copy manifest URL"
+              >
+                {hfCopied ? <Check size={14} /> : <Copy size={14} />}
+              </button>
+            </div>
+            <ol style={{ fontSize: '0.74rem', color: 'var(--md-sys-color-outline)', margin: '0.6rem 0 0', paddingLeft: '1.1rem', lineHeight: '1.6' }}>
+              <li>In HueForge: <strong>Filaments → Manage Community Sources → + Add Source</strong></li>
+              <li>Paste the copied URL and click <strong>OK</strong> — HueForge fetches &amp; auto-refreshes it.</li>
+            </ol>
+            <p style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)', marginTop: '0.5rem' }}>
+              HueForge must be able to reach this address — use SpoolKeep&apos;s LAN IP or a public tunnel, not localhost, when adding it on another machine.
+            </p>
+            <div style={{ borderTop: '1px dashed var(--md-sys-color-outline-variant)', marginTop: '0.85rem', paddingTop: '0.75rem' }}>
+              <p style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)', margin: '0 0 0.4rem' }}>
+                Prefer a one-time import? Download a static library file instead:
+              </p>
+              <a
+                href="/hueforge/library.json?download"
+                className="btn btn-secondary"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', textDecoration: 'none' }}
+              >
+                <Download size={15} />
+                Download Library JSON
+              </a>
+            </div>
           </div>
 
           {/* Google Gemini API Key */}
