@@ -120,14 +120,14 @@ function syncSpoolTagFields(spool, defaultAddedIso) {
 
   const prevTagsJson = JSON.stringify(spool.tags || []);
   const nextTagsJson = JSON.stringify(nextTags);
-  if (prevTagsJson !== nextTagsJson) {
+  if (!Array.isArray(spool.tags) || prevTagsJson !== nextTagsJson) {
     spool.tags = nextTags;
     changed = true;
   }
 
   const prevCardJson = JSON.stringify(spool.cardUids || []);
   const nextCardJson = JSON.stringify(nextCardUids);
-  if (prevCardJson !== nextCardJson) {
+  if (!Array.isArray(spool.cardUids) || prevCardJson !== nextCardJson) {
     spool.cardUids = nextCardUids;
     changed = true;
   }

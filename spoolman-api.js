@@ -257,6 +257,7 @@ function toSpoolmanFilament(spool, { vendorMap = null, filamentTagsMap = null } 
 
 function toSpoolmanSpool(spool, ctx = {}) {
   syncSpoolTagFields(spool);
+  const tags = Array.isArray(spool.tags) ? spool.tags : [];
   const id = spool.spoolmanId;
   const netWeight = netWeightOf(spool);
   const usedWeight = Math.round(usedWeightOf(spool) * 100) / 100;
@@ -265,8 +266,8 @@ function toSpoolmanSpool(spool, ctx = {}) {
   const remainingLength = Math.round(gramsToMm(remainingWeight, spool.type) * 100) / 100;
 
   const extra = { ...(spool.extra && typeof spool.extra === 'object' ? spool.extra : {}) };
-  if (spool.tags.length > 0) {
-    extra.card_uids = encodeExtraString(spool.tags.map((t) => t.uid).join(','));
+  if (tags.length > 0) {
+    extra.card_uids = encodeExtraString(tags.map((t) => t.uid).join(','));
   } else {
     delete extra.card_uids;
   }
@@ -293,7 +294,7 @@ function toSpoolmanSpool(spool, ctx = {}) {
     comment: spool.notes || null,
     archived: Boolean(spool.archived),
     extra,
-    tags: spool.tags.map((t) => ({
+    tags: tags.map((t) => ({
       uid: t.uid,
       format: t.format || null,
       added: toIsoOrNull(t.added) || toIsoOrNull(spool.dateAdded) || new Date().toISOString(),
