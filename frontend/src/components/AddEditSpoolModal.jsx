@@ -47,6 +47,16 @@ export default function AddEditSpoolModal({
   const [profileMatch, setProfileMatch] = useState(null);
   const [profileMatchLoading, setProfileMatchLoading] = useState(false);
   const [showProfilePanel, setShowProfilePanel] = useState(false);
+  const [formProfileDbPath, setFormProfileDbPath] = useState('');
+
+  // Spoolman v0.27.1 fields (tare weight, exact gram tracking, archived, native tags)
+  const [formSpoolWeight, setFormSpoolWeight] = useState('');
+  const [formArchived, setFormArchived] = useState(false);
+  const [exactUsedWeight, setExactUsedWeight] = useState(null);
+  const [usedEdited, setUsedEdited] = useState(false);
+  const [formTags, setFormTags] = useState([]);
+  const [newTagUid, setNewTagUid] = useState('');
+  const [tagBusy, setTagBusy] = useState(false);
 
   // Show color popover state
   const [showColorPopover, setShowColorPopover] = useState(false);
@@ -155,6 +165,17 @@ export default function AddEditSpoolModal({
       setFormDateOpened(editingSpool.dateOpened || '');
       setFormNetWeight(editingSpool.netWeight !== undefined && editingSpool.netWeight !== null ? String(editingSpool.netWeight) : '1000');
       setStartingWeight(editingSpool.netWeight !== undefined && editingSpool.netWeight !== null ? String(editingSpool.netWeight) : '1000');
+      setFormSpoolWeight(editingSpool.spoolWeight !== undefined && editingSpool.spoolWeight !== null ? String(editingSpool.spoolWeight) : '');
+      setEmptySpoolWeight(editingSpool.spoolWeight !== undefined && editingSpool.spoolWeight !== null ? String(editingSpool.spoolWeight) : '250');
+      setFormArchived(Boolean(editingSpool.archived));
+      setExactUsedWeight(editingSpool.usedWeight !== undefined && editingSpool.usedWeight !== null ? Number(editingSpool.usedWeight) : null);
+      setUsedEdited(false);
+      setFormProfileDbPath(editingSpool.profileDbPath || '');
+      const existingTags = Array.isArray(editingSpool.tags) && editingSpool.tags.length > 0
+        ? editingSpool.tags
+        : (Array.isArray(editingSpool.cardUids) ? editingSpool.cardUids.map(uid => ({ uid, format: null })) : []);
+      setFormTags(existingTags);
+      setNewTagUid('');
     } else {
       setFormName('');
       setFormBrand('');
@@ -175,6 +196,14 @@ export default function AddEditSpoolModal({
       setFormDateOpened('');
       setFormNetWeight('1000');
       setStartingWeight('1000');
+      setFormSpoolWeight('');
+      setEmptySpoolWeight('250');
+      setFormArchived(false);
+      setExactUsedWeight(0);
+      setUsedEdited(false);
+      setFormProfileDbPath('');
+      setFormTags([]);
+      setNewTagUid(rfidFormData?.pendingTagUid || '');
     }
 
     // Reset helper states
@@ -197,8 +226,6 @@ export default function AddEditSpoolModal({
     setOcrLoading(false);
     setShowWeightCalc(false);
     setMeasuredWeight('');
-    setEmptySpoolWeight('250');
-    setStartingWeight('1000');
     setWeightUnit('g');
     setAutofillTab('scrape');
     setIsAutofillExpanded(false);
@@ -1056,28 +1083,113 @@ export default function AddEditSpoolModal({
 
   }
 
+  const handleAddNativeTag = async () => {
+    const cleanUid = newTagUid.replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+    if (!cleanUid) {
+      toast.error('Enter a valid hex RFID/NFC UID.');
+      return;
+    }
+    if (!editingSpool?.spoolmanId) {
+      if (!formTags.some(t => t.uid === cleanUid)) {
+        setFormTags(prev => [...prev, { uid: cleanUid, format: 'ntag' }]);
+      }
+      setNewTagUid('');
+      return;
+    }
+    setTagBusy(true);
+    try {
+      const res = await fetch(`/api/v1/spool/${editingSpool.spoolmanId}/tag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid: cleanUid, format: 'ntag' })
+      });
+      if (res.status === 409) {
+        const conflict = await res.json().catch(() => ({}));
+        if (!confirm(`Tag ${cleanUid} is already linked to spool #${conflict.spool_id}. Move it to this spool?`)) return;
+        if (conflict.spool_id) {
+          await fetch(`/api/v1/spool/${conflict.spool_id}/tag/${cleanUid}`, { method: 'DELETE' });
+        }
+        const retry = await fetch(`/api/v1/spool/${editingSpool.spoolmanId}/tag`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uid: cleanUid, format: 'ntag' })
+        });
+        if (!retry.ok) throw new Error('Failed to reassign tag');
+        const created = await retry.json();
+        setFormTags(prev => [...prev.filter(t => t.uid !== created.uid), created]);
+        setNewTagUid('');
+        toast.success(`Moved tag ${created.uid} to this spool.`);
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || data.error || 'Failed to link tag');
+      setFormTags(prev => [...prev.filter(t => t.uid !== data.uid), data]);
+      setNewTagUid('');
+      toast.success(`Linked tag ${data.uid}.`);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setTagBusy(false);
+    }
+  };
+
+  const handleRemoveNativeTag = async (uid) => {
+    if (!editingSpool?.spoolmanId) {
+      setFormTags(prev => prev.filter(t => t.uid !== uid));
+      return;
+    }
+    setTagBusy(true);
+    try {
+      const res = await fetch(`/api/v1/spool/${editingSpool.spoolmanId}/tag/${encodeURIComponent(uid)}`, {
+        method: 'DELETE'
+      });
+      if (!res.ok && res.status !== 404) throw new Error('Failed to unlink tag');
+      setFormTags(prev => prev.filter(t => t.uid !== uid));
+      toast.success(`Unlinked tag ${uid}.`);
+    } catch (err) {
+      toast.error(err.message);
+    } finally {
+      setTagBusy(false);
+    }
+  };
+
   const handleSaveSpool = async (e) => {
     e.preventDefault();
+    const parsedStock = parseInt(formStock, 10);
+    const parsedNet = parseFloat(formNetWeight);
+    const parsedTare = formSpoolWeight === '' ? null : parseFloat(formSpoolWeight);
+    const parsedUsedPct = parseInt(formUsedPercentage, 10);
     const payload = {
       name: formName,
       brand: formBrand,
       type: formType,
       colourHex: formColourHex,
-      minTemp: parseInt(formMinTemp),
-      maxTemp: parseInt(formMaxTemp),
-      bedMinTemp: parseInt(formBedMinTemp),
-      bedMaxTemp: parseInt(formBedMaxTemp),
-      usedPercentage: parseInt(formUsedPercentage),
-      netWeight: parseFloat(formNetWeight) > 0 ? parseFloat(formNetWeight) : 1000,
+      minTemp: parseInt(formMinTemp, 10),
+      maxTemp: parseInt(formMaxTemp, 10),
+      bedMinTemp: parseInt(formBedMinTemp, 10),
+      bedMaxTemp: parseInt(formBedMaxTemp, 10),
+      netWeight: Number.isFinite(parsedNet) && parsedNet > 0 ? parsedNet : 1000,
+      spoolWeight: parsedTare !== null && Number.isFinite(parsedTare) && parsedTare >= 0 ? parsedTare : null,
+      archived: formArchived,
       exportedToOrca: formExportedToOrca,
+      profileDbPath: formProfileDbPath || null,
       td: formTd !== '' ? parseFloat(formTd) : null,
       notes: formNotes,
-      stock: parseInt(formStock) || 1,
+      stock: Number.isFinite(parsedStock) && parsedStock >= 0 ? parsedStock : 1,
       rfidLinked: formRfidLinked,
       rfidId: formRfidId,
       opened: formOpened,
       dateOpened: formOpened ? (formDateOpened || null) : null
     };
+
+    // Only send usedWeight / usedPercentage if creating or if the user explicitly changed usage,
+    // so editing unrelated fields never rounds away Moonraker's gram-level tracking.
+    if (!editingSpool || usedEdited) {
+      payload.usedPercentage = Number.isFinite(parsedUsedPct) ? Math.max(0, Math.min(100, parsedUsedPct)) : 0;
+      if (exactUsedWeight !== null && Number.isFinite(exactUsedWeight)) {
+        payload.usedWeight = Math.max(0, exactUsedWeight);
+      }
+    }
 
     let shouldPromptRfid = false;
     if (editingSpool && editingSpool.rfidLinked) {
@@ -1118,27 +1230,55 @@ export default function AddEditSpoolModal({
 
       if (response.ok) {
         const savedSpool = await response.json();
+        // If creating a new spool with queued native tag UIDs (e.g. from NFC scan or manual entry), link them now.
+        if (!editingSpool && savedSpool.spoolmanId) {
+          const pendingUids = [
+            ...formTags.map(t => t.uid),
+            ...(newTagUid.trim() ? [newTagUid.replace(/[^0-9a-fA-F]/g, '').toUpperCase()] : [])
+          ].filter(Boolean);
+          for (const uid of new Set(pendingUids)) {
+            await fetch(`/api/v1/spool/${savedSpool.spoolmanId}/tag`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ uid, format: 'ntag' })
+            }).catch(() => {});
+          }
+        }
         onSaveSuccess(savedSpool, shouldPromptRfid);
+      } else {
+        const err = await response.json().catch(() => ({}));
+        toast.error(err.error || 'Failed to save spool.');
       }
     } catch (error) {
       console.error('Failed to save spool:', error);
+      toast.error('Network error while saving spool.');
     }
   };
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
+  const isDbLinked = Boolean(formProfileDbPath && profileMatch?.match && formProfileDbPath === profileMatch.match.path);
   const syncState = !profileMatch?.match
-    ? 'unmatched'
-    : (profileMatch.differences?.length ? 'differs' : 'synced');
+    ? (formProfileDbPath ? 'synced' : 'unmatched')
+    : (isDbLinked || !profileMatch.differences?.length ? 'synced' : 'differs');
   const syncTitle = {
-    unmatched: 'No match in the SimplyPrint profile database',
-    differs: `Matches ${profileMatch?.match?.base} — ${profileMatch?.differences?.length} settings differ`,
-    synced: `In sync with ${profileMatch?.match?.base}`
+    unmatched: 'No SimplyPrint DB match',
+    differs: `Matched ${profileMatch?.match?.base} (${profileMatch?.differences?.length} diffs — click to link)`,
+    synced: formProfileDbPath
+      ? `Linked to SimplyPrint profile (${formProfileDbPath.split('/').pop()})`
+      : `In sync with ${profileMatch?.match?.base}`
   }[syncState];
 
   return (
-    <div className="modal-overlay">
-      <div className="modal-content">
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-content" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2>{editingSpool ? 'Edit Filament Spool' : 'Add Filament Spool'}</h2>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
@@ -1198,32 +1338,91 @@ export default function AddEditSpoolModal({
 
         {profileDbEnabled && showProfilePanel && (
           <div style={{ marginTop: '0.75rem', padding: '0.75rem', borderRadius: 'var(--md-shape-corner-medium)', border: '1px solid var(--md-sys-color-outline-variant)', backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
+            {formProfileDbPath && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', marginBottom: '0.5rem', padding: '0.4rem 0.6rem', borderRadius: '6px', backgroundColor: 'var(--md-sys-color-primary-container)', color: 'var(--md-sys-color-on-primary-container)', fontSize: '0.75rem' }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  Linked for export: <strong>{formProfileDbPath.split('/').pop()}</strong>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  style={{ padding: '0.15rem 0.5rem', fontSize: '0.7rem', flexShrink: 0 }}
+                  onClick={() => setFormProfileDbPath('')}
+                >
+                  Unlink
+                </button>
+              </div>
+            )}
             {!profileMatch?.match ? (
               <div style={{ fontSize: '0.8rem', color: 'var(--md-sys-color-outline)' }}>
-                No profile in the SimplyPrint database matches this brand and name.
+                No SimplyPrint DB match for this brand and name.
                 {profileMatch?.alternates?.length > 0 && (
-                  <> Closest: {profileMatch.alternates.slice(0, 3).map(a => a.base).join(', ')}.</>
+                  <div style={{ marginTop: '0.4rem', display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
+                    {profileMatch.alternates.slice(0, 3).map(a => (
+                      <button
+                        key={a.path}
+                        type="button"
+                        className="btn btn-secondary"
+                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
+                        onClick={() => {
+                          setFormProfileDbPath(a.path);
+                          toast.success(`Linked ${a.base} for Orca export.`);
+                        }}
+                      >
+                        Use {a.base}
+                      </button>
+                    ))}
+                  </div>
                 )}
               </div>
             ) : (
               <>
-                <div style={{ fontSize: '0.85rem', fontWeight: '600', marginBottom: '0.15rem' }}>
-                  {profileMatch.match.base}
-                </div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginBottom: '0.5rem' }}>
-                  {profileMatch.match.variant ? `@${profileMatch.match.variant} · ` : ''}
-                  {profileMatch.match.printerVendor} · match score {profileMatch.match.score}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem', marginBottom: '0.4rem' }}>
+                  <div>
+                    <div style={{ fontSize: '0.85rem', fontWeight: '600' }}>
+                      {profileMatch.match.base}
+                    </div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)' }}>
+                      {profileMatch.match.variant ? `@${profileMatch.match.variant} · ` : ''}
+                      {profileMatch.match.printerVendor} · score {profileMatch.match.score}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.35rem', flexShrink: 0 }}>
+                    {formProfileDbPath !== profileMatch.match.path && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ padding: '0.25rem 0.6rem', fontSize: '0.72rem' }}
+                        onClick={() => {
+                          setFormProfileDbPath(profileMatch.match.path);
+                          const s = profileMatch.settings || {};
+                          const low = Number(Array.isArray(s.nozzle_temperature_range_low) ? s.nozzle_temperature_range_low[0] : s.nozzle_temperature_range_low);
+                          const high = Number(Array.isArray(s.nozzle_temperature_range_high) ? s.nozzle_temperature_range_high[0] : s.nozzle_temperature_range_high);
+                          const bed = Number(Array.isArray(s.textured_plate_temp) ? s.textured_plate_temp[0] : (Array.isArray(s.hot_plate_temp) ? s.hot_plate_temp[0] : s.hot_plate_temp));
+                          if (Number.isFinite(low) && low > 0) setFormMinTemp(String(low));
+                          if (Number.isFinite(high) && high > 0) setFormMaxTemp(String(high));
+                          if (Number.isFinite(bed) && bed >= 0) {
+                            setFormBedMinTemp(String(bed));
+                            setFormBedMaxTemp(String(bed));
+                          }
+                          toast.success(`Linked ${profileMatch.match.base} for export.`);
+                        }}
+                      >
+                        Apply Profile
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {profileMatch.differences?.length ? (
                   <>
-                    <div style={{ maxHeight: '160px', overflowY: 'auto', marginBottom: '0.5rem' }}>
+                    <div style={{ maxHeight: '160px', overflowY: 'auto', marginBottom: '0.4rem' }}>
                       <table style={{ width: '100%', fontSize: '0.72rem', borderCollapse: 'collapse' }}>
                         <thead>
                           <tr style={{ textAlign: 'left', color: 'var(--md-sys-color-outline)' }}>
                             <th style={{ padding: '0.15rem 0.3rem' }}>Setting</th>
                             <th style={{ padding: '0.15rem 0.3rem' }}>Database</th>
-                            <th style={{ padding: '0.15rem 0.3rem' }}>Yours</th>
+                            <th style={{ padding: '0.15rem 0.3rem' }}>Current</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -1240,13 +1439,12 @@ export default function AddEditSpoolModal({
                       </table>
                     </div>
                     <div style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)' }}>
-                      These differences come from the material baseline, not this spool. Adjust them in
-                      Settings → Filament Profile Defaults for <strong>{formType}</strong>.
+                      Inherited from {formType} baseline (edit in Settings → Profile Defaults).
                     </div>
                   </>
                 ) : (
-                  <div style={{ fontSize: '0.8rem', color: 'var(--md-sys-color-outline)' }}>
-                    Every setting the database carries already matches your baseline.
+                  <div style={{ fontSize: '0.78rem', color: 'var(--md-sys-color-outline)' }}>
+                    Matches your {formType} baseline.
                   </div>
                 )}
               </>
@@ -1988,13 +2186,26 @@ export default function AddEditSpoolModal({
               >
                 <option value="PLA">PLA</option>
                 <option value="PLA+">PLA+</option>
+                <option value="PLA Matte">PLA Matte</option>
+                <option value="PLA Silk">PLA Silk</option>
+                <option value="PLA High Speed">PLA High Speed</option>
+                <option value="PLA-CF">PLA-CF</option>
                 <option value="PETG">PETG</option>
+                <option value="PETG HF">PETG HF</option>
+                <option value="PETG-CF">PETG-CF</option>
+                <option value="PETG-GF">PETG-GF</option>
                 <option value="ABS">ABS</option>
                 <option value="ASA">ASA</option>
                 <option value="TPU">TPU</option>
-                <option value="PVA">PVA</option>
-                <option value="Nylon">Nylon</option>
+                <option value="TPU 95A HF">TPU 95A HF</option>
+                <option value="PA">PA (Nylon)</option>
+                <option value="PA-CF">PA-CF</option>
                 <option value="PC">PC</option>
+                <option value="PCTG">PCTG</option>
+                <option value="PVA">PVA</option>
+                <option value="BVOH">BVOH</option>
+                <option value="PEBA">PEBA</option>
+                <option value="Nylon">Nylon</option>
                 <option value="PET">PET</option>
                 <option value="PP">PP</option>
                 <option value="Other">Other</option>
@@ -2082,7 +2293,7 @@ export default function AddEditSpoolModal({
                     border: '1px solid var(--md-sys-color-outline-variant)',
                     borderRadius: '12px',
                     padding: '1.25rem',
-                    boxShadow: 'var(--elevation-3)',
+                    boxShadow: 'var(--md-elevation-3)',
                     marginTop: '0.5rem',
                     width: '240px'
                   }}
@@ -2099,7 +2310,7 @@ export default function AddEditSpoolModal({
                   </div>
 
                   {/* Spectrometer Connection Badge inside Color Popover */}
-                  {td1sStatusText !== 'USB Un-supported' && (
+                  {td1sEnabled && td1sStatusText !== 'USB Un-supported' && (
                     <div
                       className={`td1s-badge ${td1sConnected ? 'connected' : 'disconnected'} ${td1sListening ? 'listening' : ''}`}
                       style={{
@@ -2227,7 +2438,10 @@ export default function AddEditSpoolModal({
 
             <div className="form-group">
               <label className="form-label" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span>Used Percentage ({formUsedPercentage}%)</span>
+                <span>
+                  Used ({formUsedPercentage}%
+                  {exactUsedWeight !== null && Number.isFinite(exactUsedWeight) ? ` · ${Math.round(exactUsedWeight)}g` : ''})
+                </span>
                 <button
                   type="button"
                   onClick={() => setShowWeightCalc(!showWeightCalc)}
@@ -2242,7 +2456,7 @@ export default function AddEditSpoolModal({
                   }}
                 >
                   <Sliders size={12} />
-                  Calculate Weights
+                  Weigh Spool
                 </button>
               </label>
               <input
@@ -2253,22 +2467,40 @@ export default function AddEditSpoolModal({
                 className="color-slider"
                 style={{ width: '100%', margin: '0.5rem 0' }}
                 value={formUsedPercentage}
-                onChange={(e) => setFormUsedPercentage(e.target.value)}
+                onChange={(e) => {
+                  const pct = parseInt(e.target.value, 10) || 0;
+                  const net = parseFloat(formNetWeight) || 1000;
+                  setFormUsedPercentage(String(pct));
+                  setExactUsedWeight(Math.round((pct / 100) * net * 10) / 10);
+                  setUsedEdited(true);
+                }}
               />
             </div>
 
             <div className="form-group">
-              <label className="form-label">Spool Filament Weight (g)</label>
-              <input
-                type="number"
-                step="any"
-                min="1"
-                className="form-input"
-                placeholder="1000"
-                value={formNetWeight}
-                onChange={(e) => setFormNetWeight(e.target.value)}
-                title="Net filament weight when the spool is full — used for Spoolman/printer usage tracking"
-              />
+              <label className="form-label">Net Filament / Empty Tare (g)</label>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <input
+                  type="number"
+                  step="any"
+                  min="1"
+                  className="form-input"
+                  placeholder="Net (1000)"
+                  value={formNetWeight}
+                  onChange={(e) => setFormNetWeight(e.target.value)}
+                  title="Net filament weight when full (g)"
+                />
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  className="form-input"
+                  placeholder="Tare (opt.)"
+                  value={formSpoolWeight}
+                  onChange={(e) => setFormSpoolWeight(e.target.value)}
+                  title="Empty spool tare weight (g, 0 allowed for Spoolman v0.27.1)"
+                />
+              </div>
             </div>
 
             {/* Weight Calculator Sub-panel */}
@@ -2284,24 +2516,39 @@ export default function AddEditSpoolModal({
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-                  <strong style={{ fontSize: '0.85rem' }}>Spool Weight Usage Calculator</strong>
+                  <strong style={{ fontSize: '0.85rem' }}>Spool Weight Calculator</strong>
                   <div style={{ display: 'flex', gap: '0.25rem', backgroundColor: 'var(--md-sys-color-surface-container-highest)', borderRadius: '4px', padding: '0.15rem' }}>
-                    <button
-                      type="button"
-                      onClick={() => setWeightUnit('g')}
-                      className={`merge-select-btn ${weightUnit === 'g' ? 'active' : ''}`}
-                      style={{ padding: '0.15rem 0.4rem', fontSize: '0.7rem', height: '20px' }}
-                    >
-                      g
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setWeightUnit('lb')}
-                      className={`merge-select-btn ${weightUnit === 'lb' ? 'active' : ''}`}
-                      style={{ padding: '0.15rem 0.4rem', fontSize: '0.7rem', height: '20px' }}
-                    >
-                      lb
-                    </button>
+                    {['g', 'lb'].map(u => (
+                      <button
+                        key={u}
+                        type="button"
+                        onClick={() => {
+                          if (u === weightUnit) return;
+                          const factor = u === 'lb' ? (1 / 453.59237) : 453.59237;
+                          const dec = u === 'lb' ? 3 : 0;
+                          const conv = (v) => {
+                            const n = parseFloat(v);
+                            return Number.isFinite(n) ? (n * factor).toFixed(dec) : v;
+                          };
+                          setMeasuredWeight(conv(measuredWeight));
+                          setEmptySpoolWeight(conv(emptySpoolWeight));
+                          setStartingWeight(conv(startingWeight));
+                          setWeightUnit(u);
+                        }}
+                        style={{
+                          padding: '0.15rem 0.5rem',
+                          fontSize: '0.72rem',
+                          borderRadius: '4px',
+                          border: 'none',
+                          cursor: 'pointer',
+                          backgroundColor: weightUnit === u ? 'var(--md-sys-color-primary)' : 'transparent',
+                          color: weightUnit === u ? 'var(--md-sys-color-on-primary)' : 'var(--md-sys-color-on-surface)',
+                          fontWeight: 600
+                        }}
+                      >
+                        {u}
+                      </button>
+                    ))}
                   </div>
                 </div>
 
@@ -2346,15 +2593,19 @@ export default function AddEditSpoolModal({
                   </div>
 
                   <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', backgroundColor: 'var(--md-sys-color-surface-container-high)', borderRadius: '6px', padding: '0.5rem 0.75rem', border: '1px solid var(--md-sys-color-outline-variant)' }}>
-                    <span style={{ fontSize: '0.7rem', color: 'var(--md-sys-color-outline)', fontWeight: 'bold' }}>CALCULATED VALUES</span>
-                    {parseFloat(measuredWeight) > 0 && parseFloat(startingWeight) > 0 ? (
-                      <div style={{ fontSize: '0.8rem', color: 'var(--md-sys-color-on-surface)' }}>
-                        Remaining Filament: <strong>{Math.max(0, parseFloat(measuredWeight) - parseFloat(emptySpoolWeight)).toFixed(weightUnit === 'g' ? 0 : 3)}{weightUnit} ({Math.max(0, Math.round(((parseFloat(measuredWeight) - parseFloat(emptySpoolWeight)) / parseFloat(startingWeight)) * 100)) || 0}%)</strong>
-                        <br />
-                        Used Filament: <strong>{100 - Math.max(0, Math.round(((parseFloat(measuredWeight) - parseFloat(emptySpoolWeight)) / parseFloat(startingWeight)) * 100)) || 0}%</strong>
-                      </div>
-                    ) : (
-                      <span style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', fontStyle: 'italic' }}>Enter weights to calculate...</span>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--md-sys-color-outline)', fontWeight: 'bold' }}>CALCULATED</span>
+                    {parseFloat(measuredWeight) > 0 && parseFloat(startingWeight) > 0 ? (() => {
+                      const rem = Math.max(0, parseFloat(measuredWeight) - (parseFloat(emptySpoolWeight) || 0));
+                      const pctRem = Math.max(0, Math.min(100, Math.round((rem / parseFloat(startingWeight)) * 100)));
+                      return (
+                        <div style={{ fontSize: '0.8rem', color: 'var(--md-sys-color-on-surface)' }}>
+                          Remaining: <strong>{rem.toFixed(weightUnit === 'g' ? 0 : 3)}{weightUnit} ({pctRem}%)</strong>
+                          <br />
+                          Used: <strong>{100 - pctRem}%</strong>
+                        </div>
+                      );
+                    })() : (
+                      <span style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', fontStyle: 'italic' }}>Enter weights…</span>
                     )}
                   </div>
                 </div>
@@ -2374,16 +2625,21 @@ export default function AddEditSpoolModal({
                     style={{ padding: '0.3rem 0.75rem', fontSize: '0.75rem' }}
                     disabled={!(parseFloat(measuredWeight) > 0 && parseFloat(startingWeight) > 0)}
                     onClick={() => {
-                      const mVal = parseFloat(measuredWeight) || 0;
-                      const eVal = parseFloat(emptySpoolWeight) || 0;
-                      const sVal = parseFloat(startingWeight) || 1;
-                      const rem = mVal - eVal;
-                      const pctUsed = 100 - Math.max(0, Math.min(100, Math.round((rem / sVal) * 100)));
+                      const toGrams = weightUnit === 'lb' ? 453.59237 : 1;
+                      const mGrams = (parseFloat(measuredWeight) || 0) * toGrams;
+                      const eGrams = (parseFloat(emptySpoolWeight) || 0) * toGrams;
+                      const sGrams = (parseFloat(startingWeight) || 1000) * toGrams;
+                      const remGrams = Math.max(0, mGrams - eGrams);
+                      const usedGrams = Math.max(0, sGrams - remGrams);
+                      const pctUsed = 100 - Math.max(0, Math.min(100, Math.round((remGrams / sGrams) * 100)));
                       setFormUsedPercentage(String(pctUsed));
+                      setExactUsedWeight(Math.round(usedGrams * 10) / 10);
+                      setUsedEdited(true);
+                      if (eGrams >= 0) setFormSpoolWeight(String(Math.round(eGrams)));
                       setShowWeightCalc(false);
                     }}
                   >
-                    Apply Calculation
+                    Apply
                   </button>
                 </div>
               </div>
@@ -2543,6 +2799,70 @@ export default function AddEditSpoolModal({
                 </div>
               </div>
             )}
+
+            <div className="form-group full-width">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.35rem' }}>
+                <label className="form-label" style={{ margin: 0 }}>Linked Hardware Tags (Spoolman v0.27 Native)</label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.78rem', color: 'var(--md-sys-color-outline)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={formArchived}
+                    onChange={(e) => setFormArchived(e.target.checked)}
+                    style={{ accentColor: 'var(--md-sys-color-primary)' }}
+                  />
+                  Archived
+                </label>
+              </div>
+              {formTags.length > 0 && (
+                <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', marginBottom: '0.5rem' }}>
+                  {formTags.map(tag => (
+                    <span
+                      key={tag.uid}
+                      style={{
+                        display: 'inline-flex', alignItems: 'center', gap: '0.35rem',
+                        backgroundColor: 'var(--md-sys-color-primary-container)',
+                        color: 'var(--md-sys-color-on-primary-container)',
+                        padding: '0.25rem 0.55rem', borderRadius: '999px',
+                        fontSize: '0.75rem', fontFamily: 'monospace'
+                      }}
+                    >
+                      <Nfc size={12} />
+                      {tag.uid}
+                      {tag.format && <span style={{ opacity: 0.75, fontFamily: 'var(--font-sans)' }}>({tag.format})</span>}
+                      <button
+                        type="button"
+                        disabled={tagBusy}
+                        onClick={() => handleRemoveNativeTag(tag.uid)}
+                        style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', display: 'flex', padding: 0 }}
+                        title="Unlink tag"
+                      >
+                        <X size={13} />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <input
+                  type="text"
+                  className="form-input"
+                  placeholder="Add RFID/NFC UID (hex, e.g. 04A2B3C4D5E6F7)"
+                  value={newTagUid}
+                  onChange={(e) => setNewTagUid(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddNativeTag(); } }}
+                  style={{ fontFamily: 'monospace', fontSize: '0.82rem' }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={tagBusy || !newTagUid.trim()}
+                  onClick={handleAddNativeTag}
+                  style={{ flexShrink: 0, fontSize: '0.8rem' }}
+                >
+                  Add Tag
+                </button>
+              </div>
+            </div>
 
             <div className="form-group full-width">
               <label className="form-label">Notes</label>

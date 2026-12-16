@@ -495,7 +495,7 @@ export default function ModelDetailsModal({
             <p style={{ fontSize: '0.8rem', color: 'var(--md-sys-color-outline)', marginBottom: '0.4rem' }}>
               Added {new Date(model.dateAdded).toLocaleDateString('en-CA')}
             </p>
-            {model.sourceUrl && (
+            {model.sourceUrl && /^https?:\/\//i.test(model.sourceUrl) && (
               <a
                 href={model.sourceUrl} target="_blank" rel="noopener noreferrer"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.8rem', color: 'var(--md-sys-color-primary)', textDecoration: 'none', marginBottom: '0.4rem' }}

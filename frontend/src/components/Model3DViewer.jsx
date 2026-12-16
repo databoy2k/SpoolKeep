@@ -49,6 +49,18 @@ export default function Model3DViewer({ fileUrl, fileName }) {
 
     let animationFrameId;
     let modelMesh;
+    let disposed = false;
+
+    const disposeObject = (obj) => {
+      if (!obj) return;
+      obj.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) {
+          if (Array.isArray(child.material)) child.material.forEach(m => m.dispose());
+          else child.material.dispose();
+        }
+      });
+    };
 
     // Load geometry
     const loadModel = async () => {
@@ -59,6 +71,10 @@ export default function Model3DViewer({ fileUrl, fileName }) {
         if (fileExt === 'stl') {
           const loader = new STLLoader();
           loader.load(fileUrl, (geometry) => {
+            if (disposed) {
+              geometry.dispose();
+              return;
+            }
             const material = new THREE.MeshStandardMaterial({
               color: 0x337150,
               roughness: 0.5,
@@ -69,6 +85,7 @@ export default function Model3DViewer({ fileUrl, fileName }) {
             centerAndScaleModel();
             setLoading(false);
           }, undefined, (err) => {
+            if (disposed) return;
             console.error('Error loading STL:', err);
             setError('Failed to load STL model.');
             setLoading(false);
@@ -76,6 +93,10 @@ export default function Model3DViewer({ fileUrl, fileName }) {
         } else if (fileExt === '3mf') {
           const loader = new ThreeMFLoader();
           loader.load(fileUrl, (group) => {
+            if (disposed) {
+              disposeObject(group);
+              return;
+            }
             modelMesh = group;
             modelMesh.traverse(child => {
               if (child.isMesh) {
@@ -92,6 +113,7 @@ export default function Model3DViewer({ fileUrl, fileName }) {
             centerAndScaleModel();
             setLoading(false);
           }, undefined, (err) => {
+            if (disposed) return;
             console.error('Error loading 3MF:', err);
             setError('Failed to load 3MF model. Make sure it is sliced correctly.');
             setLoading(false);
@@ -101,6 +123,7 @@ export default function Model3DViewer({ fileUrl, fileName }) {
           setLoading(false);
         }
       } catch (err) {
+        if (disposed) return;
         console.error(err);
         setError('Error rendering 3D preview.');
         setLoading(false);
@@ -147,8 +170,10 @@ export default function Model3DViewer({ fileUrl, fileName }) {
     window.addEventListener('resize', handleResize);
 
     return () => {
+      disposed = true;
       window.removeEventListener('resize', handleResize);
       cancelAnimationFrame(animationFrameId);
+      disposeObject(modelMesh);
       if (controls) controls.dispose();
       if (renderer) {
         renderer.dispose();
@@ -160,7 +185,7 @@ export default function Model3DViewer({ fileUrl, fileName }) {
   }, [fileUrl, fileName]);
 
   return (
-    <div style={{ position: 'relative', width: '100%', height: '400px', backgroundColor: '#0c0f0d', borderRadius: 'var(--md-shape-corner-large)', overflow: 'hidden' }}>
+    <div data-no-swipe="true" style={{ position: 'relative', width: '100%', height: '400px', backgroundColor: '#0c0f0d', borderRadius: 'var(--md-shape-corner-large)', overflow: 'hidden' }}>
       {loading && (
         <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(12,15,13,0.85)', zIndex: 10 }}>
           <RotateCw style={{ animation: 'spin 1.5s linear infinite', color: 'var(--md-sys-color-primary)', marginBottom: '0.75rem' }} size={36} />

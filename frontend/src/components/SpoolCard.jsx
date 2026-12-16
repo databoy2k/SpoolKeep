@@ -13,7 +13,13 @@ export default function SpoolCard({
   onOpenNfcWriter
 }) {
   const [isExpanded, setIsExpanded] = useState(false);
-  const remainingPercentage = 100 - spool.usedPercentage;
+  const remainingPercentage = Math.max(0, Math.min(100, Math.round(100 - (parseFloat(spool.usedPercentage) || 0))));
+  const netWeight = parseFloat(spool.netWeight) || 1000;
+  const remainingGrams = spool.usedWeight != null
+    ? Math.max(0, Math.round(netWeight - parseFloat(spool.usedWeight)))
+    : Math.round((remainingPercentage / 100) * netWeight);
+  const tagCount = Math.max(spool.tags?.length || 0, spool.cardUids?.length || 0);
+  const hasRfid = Boolean(spool.rfidLinked || tagCount > 0);
   const spoolColor = spool.colourHex || spool.colorHex || '#337150';
 
   return (
@@ -90,7 +96,7 @@ export default function SpoolCard({
           <div className="usage-block">
             <div className="usage-text-row">
               <span className="usage-lbl">Remaining</span>
-              <span className="usage-val">{remainingPercentage}%</span>
+              <span className="usage-val">{remainingGrams}g ({remainingPercentage}%)</span>
             </div>
             <div className="usage-bar-track">
               <div
@@ -129,8 +135,8 @@ export default function SpoolCard({
                 type="button"
                 className="btn-icon-only"
                 style={{
-                  width: '24px',
-                  height: '24px',
+                  width: '34px',
+                  height: '34px',
                   borderRadius: '50%',
                   border: '1px solid var(--md-sys-color-outline-variant)',
                   background: 'var(--md-sys-color-surface-container-high)',
@@ -140,7 +146,7 @@ export default function SpoolCard({
                   alignItems: 'center',
                   justifyContent: 'center',
                   fontWeight: 'bold',
-                  fontSize: '0.9rem',
+                  fontSize: '1rem',
                   transition: 'var(--transition-m3)'
                 }}
                 onClick={(e) => {
@@ -157,8 +163,8 @@ export default function SpoolCard({
                 type="button"
                 className="btn-icon-only"
                 style={{
-                  width: '24px',
-                  height: '24px',
+                  width: '34px',
+                  height: '34px',
                   borderRadius: '50%',
                   border: '1px solid var(--md-sys-color-outline-variant)',
                   background: 'var(--md-sys-color-surface-container-high)',
@@ -168,7 +174,7 @@ export default function SpoolCard({
                   alignItems: 'center',
                   justifyContent: 'center',
                   fontWeight: 'bold',
-                  fontSize: '0.9rem',
+                  fontSize: '1rem',
                   transition: 'var(--transition-m3)'
                 }}
                 onClick={(e) => {
@@ -182,20 +188,15 @@ export default function SpoolCard({
           </div>
 
           <div className="meta-block" style={{ borderTop: 'none', paddingTop: 0 }}>
-            <span className="spool-tag-id">ID: {spool.id}</span>
+            <span className="spool-tag-id">ID: {spool.id}{spool.spoolmanId ? ` · #${spool.spoolmanId}` : ''}</span>
             <button
-              className={`rfid-status ${spool.rfidLinked ? 'linked' : 'unlinked'}`}
+              className={`rfid-status ${hasRfid ? 'linked' : 'unlinked'}`}
               type="button"
               onClick={onOpenNfcWriter}
-              disabled={!isNfcSupported}
-              style={{
-                opacity: isNfcSupported ? 1 : 0.5,
-                cursor: isNfcSupported ? 'pointer' : 'not-allowed'
-              }}
-              title={isNfcSupported ? (spool.rfidLinked ? "RFID tag is linked" : "Write OpenSpool RFID Tag") : "Web NFC is not supported on this device/browser"}
+              title={hasRfid ? 'Manage / write RFID tag' : (isNfcSupported ? 'Link or write RFID tag' : 'Copy OpenSpool NFC payload')}
             >
               <Nfc size={14} />
-              {spool.rfidLinked ? 'RFID Active' : 'Write RFID'}
+              {hasRfid ? (tagCount > 1 ? `${tagCount} Tags` : 'Tag Linked') : 'Link / Write Tag'}
             </button>
           </div>
         </>

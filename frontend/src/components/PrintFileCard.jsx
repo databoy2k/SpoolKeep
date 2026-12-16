@@ -265,7 +265,7 @@ export default function PrintFileCard({
             }}>
               {file.description || 'No description.'}
             </p>
-            {file.sourceUrl && (
+            {file.sourceUrl && /^https?:\/\//i.test(file.sourceUrl) && (
               <a
                 href={file.sourceUrl} target="_blank" rel="noopener noreferrer"
                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', fontSize: '0.75rem', color: 'var(--md-sys-color-primary)', marginTop: '0.4rem', textDecoration: 'none', fontWeight: '500' }}

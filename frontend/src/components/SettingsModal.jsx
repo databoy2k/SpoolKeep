@@ -1,6 +1,6 @@
 /* global __APP_VERSION__ */
-import { useState } from 'react';
-import { Settings, X, AlertCircle, ChevronRight, Link2, Palette, Download, Copy, Check } from 'lucide-react';
+import { useState, useEffect } from 'react';
+import { Settings, X, AlertCircle, ChevronRight, Download, Copy, Check } from 'lucide-react';
 
 function fmtBytes(bytes) {
   if (!bytes) return '0 B';
@@ -34,13 +34,31 @@ export default function SettingsModal({
   setSpoolmanEnabled,
   printerUrl = '',
   setPrinterUrl,
-  onLinkPrinter,
   dataFolderSize = 0,
   onOpenFilamentDefaults
 }) {
   const [hfCopied, setHfCopied] = useState(false);
+  const [smCopied, setSmCopied] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
+
+  const spoolmanUrl = window.location.origin;
+  const copySpoolmanUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(spoolmanUrl);
+      setSmCopied(true);
+      setTimeout(() => setSmCopied(false), 2000);
+    } catch {
+      document.getElementById('sm-api-url')?.select();
+    }
+  };
 
   const hueforgeManifestUrl = `${window.location.origin}/hueforge/manifest.json`;
   const copyHueforgeUrl = async () => {
@@ -49,13 +67,12 @@ export default function SettingsModal({
       setHfCopied(true);
       setTimeout(() => setHfCopied(false), 2000);
     } catch {
-      // Clipboard blocked (non-HTTPS / permissions) — fall back to selecting the field.
       document.getElementById('hf-manifest-url')?.select();
     }
   };
 
   const totalSpools = spools.length;
-  const rfidLinkedCount = spools.filter(s => s.rfidLinked).length;
+  const rfidLinkedCount = spools.filter(s => s.rfidLinked || (s.tags?.length > 0) || (s.cardUids?.length > 0)).length;
   const totalFiles = printFiles.length;
   const stlCount = printFiles.filter(f => f.stlFile && !f.threeMfFile).length;
   const threeMfCount = printFiles.filter(f => f.threeMfFile).length;
@@ -66,8 +83,8 @@ export default function SettingsModal({
   const totalVersions = printFiles.reduce((acc, curr) => acc + (curr.colourVersions?.length ?? 0), 0);
 
   return (
-    <div className="modal-overlay">
-      <div className="modal-content" style={{ maxWidth: '560px' }}>
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-content" style={{ maxWidth: '560px' }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <Settings size={20} />
@@ -159,7 +176,7 @@ export default function SettingsModal({
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', padding: '0.5rem 0.75rem', borderRadius: 'var(--md-shape-corner-medium)', border: '1px solid var(--md-sys-color-outline-variant)', backgroundColor: 'var(--md-sys-color-surface-container-high)' }}>
               <div>
                 <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>TD1s Spectrometer</div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.15rem' }}>Show the TD1s colorimeter badge on the Add / Edit Spool form</div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.15rem' }}>Show TD1s colourimeter on spool form</div>
               </div>
               <input
                 type="checkbox"
@@ -170,8 +187,8 @@ export default function SettingsModal({
             </label>
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', cursor: 'pointer', padding: '0.5rem 0.75rem', borderRadius: 'var(--md-shape-corner-medium)', border: '1px solid var(--md-sys-color-outline-variant)', backgroundColor: 'var(--md-sys-color-surface-container-high)', marginTop: '0.5rem' }}>
               <div>
-                <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>Spoolman API (Printer Integration)</div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.15rem' }}>Expose a Spoolman-compatible API so printers (e.g. Snapmaker U1 SpoolLink) can resolve spools and report filament usage</div>
+                <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>Spoolman API (v0.27.1)</div>
+                <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.15rem' }}>Native tags + legacy card_uids at /api/v1</div>
               </div>
               <input
                 type="checkbox"
@@ -181,42 +198,46 @@ export default function SettingsModal({
               />
             </label>
 
-            {/* Printer link: read the printer's RFID cards and bind them to spools */}
             {spoolmanEnabled !== false && (
-              <div style={{ padding: '0.75rem', borderRadius: 'var(--md-shape-corner-medium)', border: '1px solid var(--md-sys-color-outline-variant)', backgroundColor: 'var(--md-sys-color-surface-container-high)', marginTop: '0.5rem' }}>
-                <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>Printer Auto-Link</div>
-                <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.15rem', marginBottom: '0.5rem' }}>
-                  Moonraker URL of the printer. SpoolKeep reads its loaded RFID spools and binds them to your inventory.
-                </div>
-                <input
-                  type="text"
-                  className="form-input"
-                  placeholder="http://10.0.1.51:7125"
-                  value={printerUrl || ''}
-                  onChange={(e) => setPrinterUrl(e.target.value)}
-                  style={{ fontFamily: 'monospace', fontSize: '0.8rem' }}
-                />
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={onLinkPrinter}
-                  disabled={!printerUrl}
-                  style={{ marginTop: '0.5rem', display: 'flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.8rem' }}
-                  title={printerUrl ? 'Read the printer and link its loaded spools' : 'Enter and save the printer URL first'}
-                >
-                  <Link2 size={14} /> Link printer spools…
-                </button>
-                {!!printerUrl && (
-                  <div style={{ fontSize: '0.7rem', color: 'var(--md-sys-color-outline)', marginTop: '0.35rem', fontStyle: 'italic' }}>
-                    Save settings first if you just changed the URL.
+              <div style={{ padding: '0.75rem', borderRadius: 'var(--md-shape-corner-medium)', border: '1px solid var(--md-sys-color-outline-variant)', backgroundColor: 'var(--md-sys-color-surface-container-high)', marginTop: '0.5rem', display: 'grid', gap: '0.6rem' }}>
+                <div>
+                  <div style={{ fontWeight: '600', fontSize: '0.82rem', marginBottom: '0.25rem' }}>Spoolman Server URL</div>
+                  <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                    <input
+                      id="sm-api-url"
+                      type="text"
+                      className="form-input"
+                      readOnly
+                      value={spoolmanUrl}
+                      onFocus={(e) => e.target.select()}
+                      style={{ fontFamily: 'monospace', fontSize: '0.78rem' }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={copySpoolmanUrl}
+                      style={{ flexShrink: 0, padding: '0.55rem 0.75rem' }}
+                      aria-label="Copy Spoolman URL"
+                    >
+                      {smCopied ? <Check size={14} /> : <Copy size={14} />}
+                    </button>
                   </div>
-                )}
+                </div>
+                <div>
+                  <div style={{ fontWeight: '600', fontSize: '0.82rem', marginBottom: '0.25rem' }}>Moonraker URL</div>
+                  <input
+                    type="text"
+                    className="form-input"
+                    placeholder="http://10.0.1.51 or http://10.0.1.51:7125"
+                    value={printerUrl || ''}
+                    onChange={(e) => setPrinterUrl(e.target.value)}
+                    style={{ fontFamily: 'monospace', fontSize: '0.8rem' }}
+                  />
+                </div>
               </div>
             )}
           </div>
 
-          {/* Filament profile defaults live on their own page -- the baseline
-              tables and the profile database are far too large for this modal. */}
           <div style={{ borderTop: '1px solid var(--md-sys-color-outline-variant)', paddingTop: '1.25rem', marginTop: '1.5rem' }}>
             <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '0.75rem' }}>Filament Profiles</h3>
             <button
@@ -241,7 +262,7 @@ export default function SettingsModal({
               <div>
                 <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>Profile Defaults &amp; Database</div>
                 <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.15rem' }}>
-                  Per-material baselines for exported OrcaSlicer presets, and the SimplyPrint profile database
+                  Material baselines &amp; SimplyPrint database sync
                 </div>
               </div>
               <ChevronRight size={18} style={{ flexShrink: 0, color: 'var(--md-sys-color-outline)' }} />
@@ -251,20 +272,7 @@ export default function SettingsModal({
           {/* HueForge Export */}
           <div style={{ borderTop: '1px solid var(--md-sys-color-outline-variant)', paddingTop: '1.25rem', marginTop: '1.5rem' }}>
             <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '0.5rem' }}>HueForge Export</h3>
-            <p style={{ fontSize: '0.78rem', color: 'var(--md-sys-color-outline)', marginBottom: '0.75rem', lineHeight: '1.5' }}>
-              Export your spools as a HueForge filament library. Download a JSON file for a one-time import, or subscribe HueForge to the live manifest URL (Filaments → Manage Community Sources) so it auto-refreshes as your inventory changes.
-            </p>
-            {/* Primary path: one-click copy the live source URL */}
-            <button
-              type="button"
-              className="btn btn-primary"
-              style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', width: '100%', justifyContent: 'center' }}
-              onClick={copyHueforgeUrl}
-            >
-              {hfCopied ? <Check size={15} /> : <Palette size={15} />}
-              {hfCopied ? 'Copied — paste into HueForge' : 'Copy HueForge Source URL'}
-            </button>
-            <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.5rem', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
               <input
                 id="hf-manifest-url"
                 type="text"
@@ -272,35 +280,29 @@ export default function SettingsModal({
                 readOnly
                 value={hueforgeManifestUrl}
                 onFocus={(e) => e.target.select()}
-                style={{ fontFamily: 'monospace', fontSize: '0.72rem' }}
+                style={{ fontFamily: 'monospace', fontSize: '0.75rem' }}
               />
               <button
                 type="button"
-                className="btn btn-secondary"
+                className="btn btn-primary"
                 style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', flexShrink: 0 }}
                 onClick={copyHueforgeUrl}
-                aria-label="Copy manifest URL"
+                aria-label="Copy HueForge manifest URL"
               >
                 {hfCopied ? <Check size={14} /> : <Copy size={14} />}
+                {hfCopied ? 'Copied' : 'Copy'}
               </button>
             </div>
-            <ol style={{ fontSize: '0.74rem', color: 'var(--md-sys-color-outline)', margin: '0.6rem 0 0', paddingLeft: '1.1rem', lineHeight: '1.6' }}>
-              <li>In HueForge: <strong>Filaments → Manage Community Sources → + Add Source</strong></li>
-              <li>Paste the copied URL and click <strong>OK</strong> — HueForge fetches &amp; auto-refreshes it.</li>
-            </ol>
-            <p style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)', marginTop: '0.5rem' }}>
-              HueForge must be able to reach this address — use SpoolKeep&apos;s LAN IP or a public tunnel, not localhost, when adding it on another machine.
-            </p>
-            <div style={{ borderTop: '1px dashed var(--md-sys-color-outline-variant)', marginTop: '0.85rem', paddingTop: '0.75rem' }}>
-              <p style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)', margin: '0 0 0.4rem' }}>
-                Prefer a one-time import? Download a static library file instead:
-              </p>
+            <div style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)', marginTop: '0.4rem' }}>
+              HueForge → Filaments → Manage Community Sources → + Add Source
+            </div>
+            <div style={{ marginTop: '0.65rem' }}>
               <a
                 href="/hueforge/library.json?download"
                 className="btn btn-secondary"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', textDecoration: 'none' }}
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', textDecoration: 'none' }}
               >
-                <Download size={15} />
+                <Download size={14} />
                 Download Library JSON
               </a>
             </div>
@@ -314,10 +316,7 @@ export default function SettingsModal({
                 <span className="tooltip-container">
                   <AlertCircle size={14} style={{ color: 'var(--md-sys-color-primary)', cursor: 'pointer' }} />
                   <span className="tooltip-text">
-                    Used for Photo OCR label scanning.<br />
-                    1. Go to <a href="https://aistudio.google.com/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--md-sys-color-primary-container)', textDecoration: 'underline', fontWeight: 'bold' }}>Google AI Studio</a>.<br />
-                    2. Sign in and click "Create API Key".<br />
-                    3. Copy and paste the key here.
+                    Used for Photo OCR label scanning (<a href="https://aistudio.google.com/" target="_blank" rel="noopener noreferrer" style={{ color: 'var(--md-sys-color-primary-container)', textDecoration: 'underline', fontWeight: 'bold' }}>Google AI Studio</a>).
                   </span>
                 </span>
               </label>
@@ -326,7 +325,7 @@ export default function SettingsModal({
                 className="form-input"
                 placeholder={
                   isEnvOverridden
-                    ? "Configured via Server Environment"
+                    ? "Set via GEMINI_API_KEY env var"
                     : (hasGeminiKey ? "Key is set (masked)" : "Enter Gemini API Key...")
                 }
                 value={geminiApiKey}
@@ -336,10 +335,10 @@ export default function SettingsModal({
               />
               <p style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.25rem' }}>
                 {isEnvOverridden
-                  ? "This key is configured via the server's GEMINI_API_KEY environment variable and cannot be edited from the UI."
+                  ? "Configured via server GEMINI_API_KEY environment variable."
                   : (hasGeminiKey
-                    ? "A key is currently active. To clear it, submit an empty key. To replace it, paste a new one."
-                    : "No key is currently configured. OCR scanning will be disabled.")
+                    ? "Key active. Submit blank to clear or paste a new key to replace."
+                    : "No key set — OCR scanning disabled.")
                 }
               </p>
             </div>
@@ -347,13 +346,11 @@ export default function SettingsModal({
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '1rem', borderTop: '1px solid var(--md-sys-color-outline-variant)', paddingTop: '1.25rem', marginTop: '1.5rem' }}>
             <button type="button" className="btn btn-secondary" onClick={onClose}>
-              {isEnvOverridden ? 'Close' : 'Cancel'}
+              Cancel
             </button>
-            {!isEnvOverridden && (
-              <button type="submit" className="btn btn-primary">
-                Save Settings
-              </button>
-            )}
+            <button type="submit" className="btn btn-primary">
+              Save Settings
+            </button>
           </div>
         </form>
       </div>

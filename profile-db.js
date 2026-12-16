@@ -1,21 +1,12 @@
 // Cross-reference SpoolKeep spools against the SimplyPrint slicer-profiles-db.
 //
 //   https://github.com/SimplyPrint/slicer-profiles-db
-//
-// The repo stores OrcaSlicer filament presets at
-//   profiles/orcaslicer/<PrinterVendor>/filament/<Preset Name>.json
-// where <Preset Name> is "<Filament Name> @<printer variant>". Roughly 6000
-// files collapse to ~1300 distinct filaments once the variant suffix is
-// stripped. We index the collapsed set, preferring the printer-agnostic
-// "@System" variant when one exists.
-//
-// Profile files are NOT raw Orca presets -- each setting is keyed by the slicer
-// version it was seen in, so they have to be flattened before use.
 
 const axios = require('axios');
 const crypto = require('crypto');
 const fs = require('fs-extra');
 const path = require('path');
+const { writeJsonAtomic } = require('./db-store');
 
 const REPO = 'SimplyPrint/slicer-profiles-db';
 const BRANCH = 'main';
@@ -31,17 +22,16 @@ const INDEX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MATCH_THRESHOLD = 55;
 const REQUEST_TIMEOUT = 20000;
 
-// Material tokens that may appear in a preset name, longest first so that
-// "PETG-CF" wins over "PETG".
 const TYPE_TOKENS = [
-  'PPA-CF', 'PPA-GF', 'PETG-CF', 'PETG HF', 'PLA-CF', 'PLA+', 'PA6-CF', 'PA6-GF',
+  'PPA-CF', 'PPA-GF', 'PETG-CF', 'PETG-GF', 'PETG HF', 'PLA-CF', 'PLA+', 'PA6-CF', 'PA6-GF',
   'PAHT-CF', 'PA-CF', 'ABS-GF', 'ASA-CF', 'PET-CF', 'PPS-CF', 'PP-CF', 'PP-GF',
-  'PE-CF', 'PCTG', 'PETG', 'PVA', 'BVOH', 'HIPS', 'TPU', 'ABS', 'ASA', 'PLA',
-  'PA6', 'PPA', 'PPS', 'PHA', 'SBS', 'EVA', 'PVB', 'PET', 'PLA', 'PC', 'PP',
+  'PE-CF', 'PCTG', 'PETG', 'PEBA', 'PVA', 'BVOH', 'HIPS', 'TPU', 'ABS', 'ASA', 'PLA',
+  'PA6', 'PPA', 'PPS', 'PHA', 'SBS', 'EVA', 'PVB', 'PET', 'PC', 'PP',
   'PE', 'PA',
 ];
 
 let indexCache = null;
+let inFlightRefresh = null;
 
 function normalise(value) {
   return String(value || '')
@@ -60,9 +50,6 @@ function detectType(name) {
   return TYPE_TOKENS.find(t => upper.includes(t)) || null;
 }
 
-// Reduce a material to its family so PLA / PLA+ / PLA-CF / PLA Matte all
-// compare equal. Without this an exact "SUNLU PLA+ 2.0" hit gets penalised for
-// not being literally "PLA".
 function familyOf(type) {
   const detected = detectType(type) || String(type || '').toUpperCase();
   return detected
@@ -83,10 +70,6 @@ async function getTree(sha, recursive = false) {
 }
 
 async function fetchProfileTree() {
-  // A recursive listing of the repo root exceeds GitHub's cap and comes back
-  // truncated, so walk down to profiles/orcaslicer first and recurse only from
-  // there. Three API calls total, which matters on the unauthenticated
-  // 60-requests-per-hour budget.
   const root = await getTree(BRANCH);
   const profiles = root.tree.find(n => n.path === 'profiles' && n.type === 'tree');
   if (!profiles) throw new Error('profiles/ not found in profile DB');
@@ -112,11 +95,33 @@ async function fetchProfileTree() {
   return { entries, parentSha: orca.sha };
 }
 
+/**
+ * Rank variants so Snapmaker U1 (0.4 nozzle) and printer-agnostic @System
+ * profiles win over 0.2mm/0.8mm or legacy J1/Dual/Bambu variants.
+ */
+function variantRank(printerVendor, variant) {
+  const v = String(variant || '');
+  const vl = v.toLowerCase();
+  if (printerVendor === 'Snapmaker') {
+    if (/\bu1\b/i.test(v) && !/0\.[268]/.test(v)) return 100;
+    if (/\bu1\b/i.test(v)) return 85;
+    if (/0\.4/.test(v) && !/\b(j1|dual|a150|a250|a350)\b/i.test(v)) return 65;
+    if (/0\.2|0\.8/.test(v)) return 5;
+    return 25;
+  }
+  if (v === 'System') return 90;
+  if (!v) return 60;
+  if (vl.includes('0.4')) return 50;
+  if (vl.includes('0.2') || vl.includes('0.8')) return 5;
+  return 20;
+}
+
 function collapseVariants(entries) {
   const byBase = new Map();
   for (const entry of entries) {
     const [base, variant = ''] = entry.preset.split(/\s+@/);
     const existing = byBase.get(base);
+    const rank = variantRank(entry.printerVendor, variant);
     const candidate = {
       base,
       variant,
@@ -124,31 +129,42 @@ function collapseVariants(entries) {
       printerVendor: entry.printerVendor,
       type: detectType(base),
       tokens: tokenise(base),
+      _rank: rank,
     };
-    // Printer-agnostic "@System" presets are the safest default; otherwise keep
-    // whichever variant we saw first.
-    if (!existing || (variant === 'System' && existing.variant !== 'System')) {
+    if (!existing || rank > existing._rank) {
       byBase.set(base, candidate);
     }
   }
-  return [...byBase.values()].sort((a, b) => a.base.localeCompare(b.base));
+  return [...byBase.values()]
+    .map(({ _rank, ...rest }) => rest)
+    .sort((a, b) => a.base.localeCompare(b.base));
 }
 
 async function refreshIndex() {
-  const { entries, parentSha } = await fetchProfileTree();
-  const collapsed = collapseVariants(entries);
-  const index = {
-    repo: REPO,
-    branch: BRANCH,
-    sha: parentSha || null,
-    fetchedAt: new Date().toISOString(),
-    fileCount: entries.length,
-    entries: collapsed,
-  };
-  await fs.ensureDir(DATA_DIR);
-  await fs.writeJson(INDEX_FILE, index);
-  indexCache = index;
-  return index;
+  if (inFlightRefresh) return inFlightRefresh;
+  inFlightRefresh = (async () => {
+    try {
+      const { entries, parentSha } = await fetchProfileTree();
+      const collapsed = collapseVariants(entries);
+      const index = {
+        repo: REPO,
+        branch: BRANCH,
+        sha: parentSha || null,
+        fetchedAt: new Date().toISOString(),
+        fileCount: entries.length,
+        entries: collapsed,
+      };
+      await fs.ensureDir(DATA_DIR);
+      // Clear stale per-profile cache on explicit refresh so updated profiles are fetched fresh.
+      await fs.remove(CACHE_DIR).catch(() => {});
+      await writeJsonAtomic(INDEX_FILE, index, 0);
+      indexCache = index;
+      return index;
+    } finally {
+      inFlightRefresh = null;
+    }
+  })();
+  return inFlightRefresh;
 }
 
 async function loadIndex() {
@@ -168,7 +184,7 @@ async function ensureIndex() {
     try {
       return await refreshIndex();
     } catch {
-      return index; // stale beats nothing
+      return index;
     }
   }
   return index;
@@ -197,12 +213,7 @@ function scoreEntry(entry, queryTokens, spoolType) {
 
   let score = 50 * entryCoverage + 20 * queryCoverage;
 
-  // The vendor prefix carries most of the signal -- "SUNLU PLA+" should never
-  // match a spool branded eSUN just because both are PLA.
   if (querySet.has(entryTokens[0])) score += 40;
-
-  // Same token set both ways: the preset name and the spool name are the same
-  // filament, not merely overlapping.
   if (entryCoverage === 1 && queryCoverage === 1) score += 15;
 
   if (entry.type && spoolType) {
@@ -238,8 +249,6 @@ async function match({ brand, name, type }) {
   };
 }
 
-// SimplyPrint stores {settings: {key: {slicerVersion: value}}}. Take the newest
-// version present for each key and drop Orca's "nil" placeholders.
 function flattenProfile(doc) {
   const out = {};
   for (const [key, versions] of Object.entries(doc.settings || {})) {
@@ -263,9 +272,8 @@ function compareVersions(a, b) {
 
 async function fetchProfile(profilePath) {
   const index = await ensureIndex();
-  // Only ever fetch paths the index vouches for -- this endpoint is reachable
-  // from the browser and must not become an arbitrary-URL fetcher.
-  if (!index || !index.entries.some(e => e.path === profilePath)) {
+  const entry = index && index.entries.find(e => e.path === profilePath);
+  if (!entry) {
     throw new Error('Unknown profile path');
   }
 
@@ -282,11 +290,13 @@ async function fetchProfile(profilePath) {
     path: profilePath,
     name: data.name,
     vendor: data.vendor,
+    variant: entry.variant || '',
+    printerVendor: entry.printerVendor || '',
     filamentId: data.filament_id || null,
     settings: flattened,
   };
   await fs.ensureDir(CACHE_DIR);
-  await fs.writeJson(cacheFile, record);
+  await writeJsonAtomic(cacheFile, record, 2);
   return record;
 }
 

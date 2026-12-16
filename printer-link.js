@@ -28,8 +28,13 @@
 //   GET  /api/printer/screen/*      - proxy for the firmware's touchscreen mirror (/screen)
 
 const fs = require('fs-extra');
+const {
+  normalizeTagUid,
+  normalizeTagFormat,
+  assignTagExclusive,
+} = require('./db-store');
 
-let deps = null; // { dbFile, logMsg, axios, getPrinterUrl, onSpoolUpdated }
+let deps = null; // { dbFile, spoolsStore, logMsg, axios, getPrinterUrl, onSpoolUpdated }
 
 // Last set of unbound card UIDs we logged, so polling the Printer page every
 // few seconds does not fill the log with the same line.
@@ -131,7 +136,10 @@ function normType(t) {
 function matchSpools(spools, read) {
   const laneUid = normUid(read.cardUid);
   const uidSpool = laneUid
-    ? spools.find(s => (Array.isArray(s.cardUids) ? s.cardUids : []).some(u => normUid(u) === laneUid))
+    ? spools.find(s =>
+      (Array.isArray(s.tags) && s.tags.some(t => normUid(t.uid) === laneUid)) ||
+      (Array.isArray(s.cardUids) && s.cardUids.some(u => normUid(u) === laneUid))
+    )
     : null;
 
   const scored = spools.map(spool => {
@@ -204,8 +212,8 @@ function extruderIndex(name) {
 // while the printer is idle. The firmware refuses it mid-print too, but with a
 // coded error that means nothing to anyone reading it here.
 function feedBlockedReason(printState) {
-  if (printState === 'printing') return 'The printer is printing; load and unload are only available when it is idle.';
-  if (printState === 'paused') return 'The print is paused; resume or cancel it before loading or unloading by hand.';
+  if (printState === 'printing') return 'Printer busy (printing) — load/unload disabled.';
+  if (printState === 'paused') return 'Print paused — load/unload disabled.';
   return null;
 }
 
@@ -349,6 +357,7 @@ function buildLanes(info, ptc, spools, { includeEmpty = false } = {}) {
           type: linked.type,
           colourHex: linked.colourHex || linked.colorHex,
           usedPercentage: linked.usedPercentage,
+          usedWeight: linked.usedWeight,
           netWeight: linked.netWeight
         }
         : null,
@@ -399,20 +408,40 @@ function channelFrom(body) {
   return n >= 0 && n <= 3 ? n : null;
 }
 
-// Remember the lane's card UID on the spool it was just linked to, so the next
-// read is an exact match instead of a guess.
-async function rememberCardUid(spoolmanId, cardUid) {
-  const uid = normUid(cardUid);
+// Remember the lane's card UID on the spool it was just linked to, enforcing
+// Spoolman v0.27.1's global 1-to-1 tag uniqueness invariant.
+async function rememberCardUid(spoolmanId, cardUid, cardType = null) {
+  const uid = normalizeTagUid(cardUid);
   if (!uid) return;
-  const spools = await fs.readJson(deps.dbFile);
-  const spool = spools.find(s => s.spoolmanId === spoolmanId);
-  if (!spool) return;
-  if (!Array.isArray(spool.cardUids)) spool.cardUids = [];
-  if (spool.cardUids.some(u => normUid(u) === uid)) return;
-  spool.cardUids.push(uid);
-  await fs.writeJson(deps.dbFile, spools, { spaces: 2 });
-  deps.logMsg('INFO', `Printer link: card ${uid} remembered on spool #${spoolmanId}`);
-  if (deps.onSpoolUpdated) deps.onSpoolUpdated(spool);
+  const format = normalizeTagFormat(cardType);
+
+  const run = async (spools, markDirty) => {
+    const spool = spools.find(s => s.spoolmanId === spoolmanId);
+    if (!spool) return null;
+    const { previousHolder, changed } = assignTagExclusive(spools, spool, uid, format);
+    if (changed && markDirty) markDirty();
+    return { spool, previousHolder, changed };
+  };
+
+  let outcome;
+  if (deps.spoolsStore) {
+    outcome = await deps.spoolsStore.withLock((spools, { markDirty }) => run(spools, markDirty));
+  } else {
+    const spools = await fs.readJson(deps.dbFile);
+    let dirty = false;
+    outcome = await run(spools, () => { dirty = true; });
+    if (dirty) await fs.writeJson(deps.dbFile, spools, { spaces: 2 });
+  }
+
+  if (outcome?.changed) {
+    if (outcome.previousHolder) {
+      deps.logMsg('INFO', `Printer link: moved card ${uid} from spool #${outcome.previousHolder.spoolmanId} to #${spoolmanId}`);
+      if (deps.onSpoolUpdated) deps.onSpoolUpdated(outcome.previousHolder);
+    } else {
+      deps.logMsg('INFO', `Printer link: card ${uid} linked to spool #${spoolmanId}${format ? ` (${format})` : ''}`);
+    }
+    if (deps.onSpoolUpdated) deps.onSpoolUpdated(outcome.spool);
+  }
 }
 
 // Poll the printer for unbound cards even when nobody has the Printer page
@@ -448,6 +477,7 @@ function startUnboundCardWatch({ intervalMs = 60000 } = {}) {
 function registerPrinterLinkApi(app, options) {
   deps = {
     dbFile: options.dbFile,
+    spoolsStore: options.spoolsStore || null,
     logMsg: options.logMsg || (() => {}),
     axios: options.axios,
     getPrinterUrl: options.getPrinterUrl || (() => ''),
@@ -491,11 +521,12 @@ function registerPrinterLinkApi(app, options) {
     const base = printerUrl();
     if (!base) return res.json({ configured: false, reachable: false, lanes: [] });
     try {
-      const { info, ptc, printState, activeExtruder } = await fetchPrinterState();
-      const spools = await fs.readJson(deps.dbFile);
-      const spoolman = await deps.axios
-        .get(`${base}/server/spoolman/status`, { timeout: 6000 })
-        .catch(() => null);
+      const [printerState, spools, spoolman] = await Promise.all([
+        fetchPrinterState(),
+        deps.spoolsStore ? deps.spoolsStore.read() : fs.readJson(deps.dbFile),
+        deps.axios.get(`${base}/server/spoolman/status`, { timeout: 6000 }).catch(() => null),
+      ]);
+      const { info, ptc, printState, activeExtruder } = printerState;
       const lanes = buildLanes(info, ptc, spools, { includeEmpty: true });
       logUnboundCards(lanes);
       res.json({
@@ -504,7 +535,6 @@ function registerPrinterLinkApi(app, options) {
         spoolmanConnected: !!spoolman?.data?.result?.spoolman_connected,
         printState,
         activeExtruder,
-        // Null when loading/unloading is allowed; otherwise why it is not.
         feedBlocked: feedBlockedReason(printState),
         lanes
       });
@@ -586,7 +616,7 @@ function registerPrinterLinkApi(app, options) {
       await sendGcode(`SET_SPOOL_ID LANE=E${channel} SPOOL_ID=${spoolId}`);
       if (spoolId > 0 && req.body?.cardUid) {
         try {
-          await rememberCardUid(spoolId, req.body.cardUid);
+          await rememberCardUid(spoolId, req.body.cardUid, req.body.cardType || null);
         } catch (uidError) {
           deps.logMsg('ERROR', `Printer: could not store card UID for #${spoolId}`, uidError);
         }
@@ -693,7 +723,7 @@ function registerPrinterLinkApi(app, options) {
       'SET_PRINT_FILAMENT_CONFIG',
       `CONFIG_EXTRUDER=${channel}`,
       `VENDOR="${vendor}"`,
-      `FILAMENT_TYPE=${material}`,
+      `FILAMENT_TYPE="${material}"`,
       `FILAMENT_SUBTYPE="${subType}"`,
       `COLOR_NUMS=${colours.length}`,
       `COLORS=${colours.join(',')}`,
@@ -722,7 +752,7 @@ function registerPrinterLinkApi(app, options) {
     for (const link of links) {
       const lane = String(link.lane || '').trim();
       const spoolId = parseInt(link.spoolmanId, 10);
-      if (!/^E\d+$/.test(lane) || !Number.isFinite(spoolId)) {
+      if (!/^E[0-3]$/.test(lane) || !Number.isFinite(spoolId) || spoolId < 0) {
         results.push({ lane, ok: false, error: 'invalid lane or spoolmanId' });
         continue;
       }
@@ -736,7 +766,7 @@ function registerPrinterLinkApi(app, options) {
         deps.logMsg('INFO', `Printer link: ${script} -> ${ok ? 'ok' : 'unexpected response'}`);
         if (ok && spoolId > 0 && link.cardUid) {
           try {
-            await rememberCardUid(spoolId, link.cardUid);
+            await rememberCardUid(spoolId, link.cardUid, link.cardType || null);
           } catch (uidError) {
             deps.logMsg('ERROR', `Printer link: could not store card UID for #${spoolId}`, uidError);
           }

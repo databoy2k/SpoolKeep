@@ -18,7 +18,6 @@ window.JSZip = JSZip;
 // Import utility functions and components
 import { getColorNameFromHex, getColourFamily } from './utils/colorUtils';
 import SettingsModal from './components/SettingsModal';
-import LinkPrinterModal from './components/LinkPrinterModal';
 import RfidWriterModal from './components/RfidWriterModal';
 import RfidReaderModal from './components/RfidReaderModal';
 import Model3DViewer from './components/Model3DViewer';
@@ -35,6 +34,19 @@ import PrinterPage from './components/PrinterPage';
 export default function App() {
   // Theme State
   const [theme, setTheme] = useState(() => localStorage.getItem('spoolkeep-theme') || 'system');
+  const [systemPrefersLight, setSystemPrefersLight] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (!mq) return;
+    const onChange = (e) => setSystemPrefersLight(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  const isLightTheme = theme === 'light' || (theme === 'system' && systemPrefersLight);
 
   useEffect(() => {
     if (theme === 'system') {
@@ -53,14 +65,21 @@ export default function App() {
     });
   };
 
-  // Current Page State (Spools vs. Print Files)
+  // Current Page State (Spools vs. Print Files vs. Printer)
   const [currentPage, setCurrentPage] = useState(() => localStorage.getItem('spoolkeep-page') || 'spools');
-  const touchStartX = useRef(null);
+  const touchStartRef = useRef(null);
   const slideDir = useRef(null);
 
   const navigateTo = (page) => {
     if (page === currentPage) return;
-    slideDir.current = page === 'spools' ? 'left' : 'right';
+    const order = ['spools', 'files', 'printer'];
+    const from = order.indexOf(currentPage);
+    const to = order.indexOf(page);
+    if (from !== -1 && to !== -1) {
+      slideDir.current = to < from ? 'left' : 'right';
+    } else {
+      slideDir.current = page === 'spools' ? 'left' : 'right';
+    }
     setCurrentPage(page);
   };
   // Pages reachable only from Settings, not from the nav tabs.
@@ -132,8 +151,10 @@ export default function App() {
   const [rfidReadStatus, setRfidReadStatus] = useState('idle'); // idle | scanning | success | notFound | error
   const [rfidReadError, setRfidReadError] = useState('');
   const [rfidReadPayload, setRfidReadPayload] = useState(null);
+  const [rfidScannedUid, setRfidScannedUid] = useState('');
   const [scannedSpool, setScannedSpool] = useState(null);
   const [highlightedSpoolId, setHighlightedSpoolId] = useState(null);
+  const nfcAbortRef = useRef(null);
 
   // Settings State
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
@@ -144,7 +165,8 @@ export default function App() {
   const [td1sEnabled, setTd1sEnabled] = useState(false);
   const [spoolmanEnabled, setSpoolmanEnabled] = useState(true);
   const [printerUrl, setPrinterUrl] = useState('');
-  const [isLinkPrinterModalOpen, setIsLinkPrinterModalOpen] = useState(false);
+  const [defaultSpoolSort, setDefaultSpoolSort] = useState('colour');
+  const [defaultFilesSort, setDefaultFilesSort] = useState('dateAddedNewest');
   const [dataFolderSize, setDataFolderSize] = useState(0);
 
   // Filament profile defaults + SimplyPrint profile database
@@ -194,9 +216,13 @@ export default function App() {
       if (dismissedAt && Date.now() - dismissedAt < 30 * 24 * 60 * 60 * 1000) return;
       setInstallPromptEvent(e);
     };
+    const onInstalled = () => setInstallPromptEvent(null);
     window.addEventListener('beforeinstallprompt', handler);
-    window.addEventListener('appinstalled', () => setInstallPromptEvent(null));
-    return () => window.removeEventListener('beforeinstallprompt', handler);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handler);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
   }, []);
 
   // Auto-hide the install banner if it's ignored for 15 seconds
@@ -329,17 +355,29 @@ export default function App() {
     return result;
   };
 
-  const handleTouchStart = (e) => { touchStartX.current = e.touches[0].clientX; };
+  const handleTouchStart = (e) => {
+    if (e.touches.length !== 1) return;
+    if (
+      isAddEditModalOpen || isSettingsModalOpen || isNfcModalOpen || isRfidReadModalOpen ||
+      isUploadModalOpen || isEditPrintFileModalOpen || isAddCvModalOpen ||
+      activeModelDetails || activeViewerModel
+    ) return;
+    const target = e.target;
+    if (target?.closest?.('[data-no-swipe], .modal-overlay, .three-canvas-container, .autofill-tabs, .thumbnail-carousel, input, select, textarea')) {
+      return;
+    }
+    touchStartRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+  };
   const handleTouchEnd = (e) => {
-    if (touchStartX.current === null) return;
-    const delta = e.changedTouches[0].clientX - touchStartX.current;
-    touchStartX.current = null;
-    if (Math.abs(delta) < 80) return;
-    // Swipe walks the nav tabs in the order they are shown.
+    if (!touchStartRef.current) return;
+    const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+    touchStartRef.current = null;
+    if (Math.abs(dx) < 80 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
     const order = ['spools', 'files', 'printer'];
     const from = order.indexOf(currentPage);
     if (from === -1) return;
-    const to = from + (delta > 0 ? -1 : 1);
+    const to = from + (dx > 0 ? -1 : 1);
     if (to >= 0 && to < order.length) navigateTo(order[to]);
   };
 
@@ -616,19 +654,25 @@ export default function App() {
   };
 
 
-  async function fetchSettings() {
+  async function fetchSettings({ includeSize = false, applyLiveSort = true } = {}) {
     try {
-      const response = await fetch('/api/settings');
+      const response = await fetch(includeSize ? '/api/settings?includeSize=1' : '/api/settings');
       const data = await response.json();
       setGeminiApiKey(data.geminiApiKey || '');
       setHasGeminiKey(data.hasGeminiKey || false);
       setIsEnvOverridden(data.isEnvOverridden || false);
-      if (data.defaultSpoolSort) setSortBy(data.defaultSpoolSort);
-      if (data.defaultFilesSort) setFileSort(data.defaultFilesSort);
+      if (data.defaultSpoolSort) {
+        setDefaultSpoolSort(data.defaultSpoolSort);
+        if (applyLiveSort) setSortBy(data.defaultSpoolSort);
+      }
+      if (data.defaultFilesSort) {
+        setDefaultFilesSort(data.defaultFilesSort);
+        if (applyLiveSort) setFileSort(data.defaultFilesSort);
+      }
       setTd1sEnabled(data.td1sEnabled || false);
       setSpoolmanEnabled(data.spoolmanEnabled !== false);
       setPrinterUrl(data.printerUrl || '');
-      setDataFolderSize(data.dataFolderSize || 0);
+      if (data.dataFolderSize !== undefined) setDataFolderSize(data.dataFolderSize || 0);
       setFilamentBaselines(data.filamentBaselines || {});
       setFilamentTypesInUse(data.filamentTypesInUse || []);
       setFilamentBaselineOverrides(data.filamentBaselineOverrides || {});
@@ -706,8 +750,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           geminiApiKey,
-          defaultSpoolSort: sortBy,
-          defaultFilesSort: fileSort,
+          defaultSpoolSort,
+          defaultFilesSort,
           td1sEnabled,
           spoolmanEnabled,
           printerUrl
@@ -718,6 +762,8 @@ export default function App() {
         setGeminiApiKey(data.geminiApiKey || '');
         setHasGeminiKey(data.hasGeminiKey || false);
         setIsEnvOverridden(data.isEnvOverridden || false);
+        setSortBy(defaultSpoolSort);
+        setFileSort(defaultFilesSort);
         setIsSettingsModalOpen(false);
         toast.success('Settings saved.');
       } else {
@@ -825,18 +871,114 @@ export default function App() {
     return payload;
   };
 
+  const stopNfcScan = () => {
+    if (nfcAbortRef.current) {
+      nfcAbortRef.current.abort();
+      nfcAbortRef.current = null;
+    }
+  };
+
+  const normalizeTagUid = (raw) => String(raw || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+
+  const handleLinkHardwareTag = async (spool, rawUid) => {
+    const uid = normalizeTagUid(rawUid);
+    if (!spool?.spoolmanId || !uid) return false;
+    const res = await fetch(`/api/v1/spool/${spool.spoolmanId}/tag`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid, format: 'ntag' })
+    });
+    if (res.status === 409) {
+      const conflict = await res.json().catch(() => ({}));
+      const holderId = conflict.spool_id;
+      const move = confirm(`Tag ${uid} is already linked to spool #${holderId}. Move it to ${spool.name}?`);
+      if (!move) return false;
+      if (holderId) {
+        await fetch(`/api/v1/spool/${holderId}/tag/${uid}`, { method: 'DELETE' });
+      }
+      const retry = await fetch(`/api/v1/spool/${spool.spoolmanId}/tag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ uid, format: 'ntag' })
+      });
+      if (!retry.ok) throw new Error('Failed to reassign tag');
+      await fetchSpools();
+      return true;
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.message || err.error || 'Failed to link tag');
+    }
+    await fetchSpools();
+    return true;
+  };
+
+  const handleLinkNfcUidOnly = async () => {
+    if (!activeNfcSpool) return;
+    stopNfcScan();
+    setNfcStatus('scanning');
+    setNfcErrorMsg('');
+    try {
+      if (!('NDEFReader' in window)) {
+        throw new Error('Web NFC requires Chrome on Android.');
+      }
+      const ctrl = new AbortController();
+      nfcAbortRef.current = ctrl;
+      const ndef = new window.NDEFReader();
+      await ndef.scan({ signal: ctrl.signal });
+      ndef.addEventListener('reading', async ({ serialNumber }) => {
+        stopNfcScan();
+        const uid = normalizeTagUid(serialNumber);
+        if (!uid) {
+          setNfcStatus('error');
+          setNfcErrorMsg('Could not read hardware UID from this tag.');
+          return;
+        }
+        try {
+          const ok = await handleLinkHardwareTag(activeNfcSpool, uid);
+          if (ok) {
+            setNfcStatus('success');
+            toast.success(`Linked tag ${uid} to ${activeNfcSpool.name}.`);
+            confetti({ particleCount: 80, spread: 60, colors: ['#337150', '#ffffff'] });
+          } else {
+            setNfcStatus('idle');
+          }
+        } catch (err) {
+          setNfcStatus('error');
+          setNfcErrorMsg(err.message);
+        }
+      }, { once: true });
+      ndef.addEventListener('readingerror', () => {
+        stopNfcScan();
+        setNfcStatus('error');
+        setNfcErrorMsg('Could not read tag. Hold it closer and try again.');
+      }, { once: true });
+    } catch (error) {
+      stopNfcScan();
+      setNfcStatus('error');
+      setNfcErrorMsg(error.message || 'NFC scan failed.');
+    }
+  };
+
   const handleWriteNfc = async () => {
     if (!activeNfcSpool) return;
+    stopNfcScan();
     setNfcStatus('scanning');
     setNfcErrorMsg('');
 
     try {
       if (!('NDEFReader' in window)) {
-        throw new Error('Web NFC is not supported on this browser or device. Please use Chrome on Android, or copy the JSON payload below for manual NFC writer apps.');
+        throw new Error('Web NFC requires Chrome on Android. Use the JSON fallback below for external NFC apps.');
       }
 
+      const ctrl = new AbortController();
+      nfcAbortRef.current = ctrl;
       const ndef = new window.NDEFReader();
-      await ndef.scan();
+      let capturedUid = '';
+      ndef.addEventListener('reading', ({ serialNumber }) => {
+        capturedUid = normalizeTagUid(serialNumber);
+      }, { once: true });
+      await ndef.scan({ signal: ctrl.signal });
 
       setNfcStatus('writing');
       const payload = generateOpenSpoolPayload(activeNfcSpool);
@@ -848,20 +990,24 @@ export default function App() {
           data: new TextEncoder().encode(JSON.stringify(payload))
         }]
       });
+      stopNfcScan();
 
-      const updateRes = await fetch(`/api/spools/${activeNfcSpool.id}`, {
+      await fetch(`/api/spools/${activeNfcSpool.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ rfidLinked: true, rfidId: activeNfcSpool.id })
       });
 
-      if (updateRes.ok) {
+      if (capturedUid && activeNfcSpool.spoolmanId) {
+        await handleLinkHardwareTag(activeNfcSpool, capturedUid).catch(() => {});
+      } else {
         fetchSpools();
       }
 
       setNfcStatus('success');
       confetti({ particleCount: 80, spread: 60, colors: ['#337150', '#ffffff'] });
     } catch (error) {
+      stopNfcScan();
       console.error('NFC Write Error:', error);
       setNfcStatus('error');
       setNfcErrorMsg(error.message || 'An unknown error occurred.');
@@ -873,70 +1019,102 @@ export default function App() {
     setRfidReadStatus('idle');
     setRfidReadError('');
     setRfidReadPayload(null);
+    setRfidScannedUid('');
     setScannedSpool(null);
 
-    // Auto-scan if Web NFC is supported
     if ('NDEFReader' in window) {
       startRfidReading();
     }
   };
 
   const startRfidReading = async () => {
+    stopNfcScan();
     setRfidReadStatus('scanning');
     setRfidReadError('');
+    setRfidScannedUid('');
     try {
+      const ctrl = new AbortController();
+      nfcAbortRef.current = ctrl;
       const ndef = new window.NDEFReader();
-      await ndef.scan();
+      await ndef.scan({ signal: ctrl.signal });
 
-      ndef.addEventListener("reading", ({ message }) => {
-        try {
-          const record = message.records[0];
-          if (!record) {
-            throw new Error('NFC Tag is empty or has no records.');
+      ndef.addEventListener("reading", ({ serialNumber, message }) => {
+        stopNfcScan();
+        const uid = normalizeTagUid(serialNumber);
+        setRfidScannedUid(uid);
+
+        // 1) Native Spoolman v0.27.1 hardware UID match first (works on blank NTAGs & read-only factory tags)
+        if (uid) {
+          const byUid = spools.find(s =>
+            (s.tags || []).some(t => normalizeTagUid(t.uid) === uid) ||
+            (s.cardUids || []).some(u => normalizeTagUid(u) === uid)
+          );
+          if (byUid) {
+            setScannedSpool(byUid);
+            setRfidReadStatus('success');
+            setTimeout(() => {
+              setIsRfidReadModalOpen(false);
+              handleSurfaceSpool(byUid.id);
+            }, 900);
+            return;
           }
-
-          const textDecoder = new TextDecoder(record.encoding || 'utf-8');
-          const jsonText = textDecoder.decode(record.data);
-          const payload = JSON.parse(jsonText);
-
-          handleProcessRfidPayload(payload);
-        } catch {
-          setRfidReadStatus('error');
-          setRfidReadError('Failed to parse tag payload. Make sure it is a valid OpenSpool JSON tag.');
         }
-      });
+
+        // 2) Fallback: OpenSpool NDEF JSON payload
+        try {
+          const record = message?.records?.[0];
+          if (record) {
+            const textDecoder = new TextDecoder(record.encoding || 'utf-8');
+            const jsonText = textDecoder.decode(record.data);
+            const payload = JSON.parse(jsonText);
+            handleProcessRfidPayload(payload, uid);
+            return;
+          }
+        } catch {
+          // Non-JSON NDEF payload on a tag with a valid hardware UID
+        }
+
+        if (uid) {
+          setRfidReadPayload({ _hardwareUid: uid });
+          setScannedSpool(null);
+          setRfidReadStatus('notFound');
+        } else {
+          setRfidReadStatus('error');
+          setRfidReadError('Empty tag and no hardware UID available.');
+        }
+      }, { once: true });
 
       ndef.addEventListener("readingerror", () => {
+        stopNfcScan();
         setRfidReadStatus('error');
-        setRfidReadError('Hardware error: Could not read tag. Try positioning the tag closer to your device.');
-      });
+        setRfidReadError('Could not read tag. Hold it closer and try again.');
+      }, { once: true });
     } catch (err) {
+      stopNfcScan();
       setRfidReadStatus('error');
       setRfidReadError(err.message || 'Web NFC Scanner could not start.');
     }
   };
 
-  const handleProcessRfidPayload = (payload) => {
+  const handleProcessRfidPayload = (payload, hardwareUid = '') => {
     if (!payload || typeof payload !== 'object') {
       setRfidReadStatus('error');
-      setRfidReadError('Invalid OpenSpool RFID Tag: Make sure the tag contains valid OpenSpool JSON data.');
+      setRfidReadError('Invalid OpenSpool JSON tag.');
       return;
     }
 
-    setRfidReadPayload(payload);
+    setRfidReadPayload(hardwareUid ? { ...payload, _hardwareUid: hardwareUid } : payload);
 
     if (payload.id) {
-      // Search database for a spool matching ID or rfidId
       const found = spools.find(s => s.id === payload.id || s.rfidId === payload.id);
       if (found) {
         setScannedSpool(found);
         setRfidReadStatus('success');
 
-        // Close modal and focus on the spool
         setTimeout(() => {
           setIsRfidReadModalOpen(false);
           handleSurfaceSpool(found.id);
-        }, 1000);
+        }, 900);
         return;
       }
     }
@@ -946,74 +1124,17 @@ export default function App() {
   };
 
   const handleSurfaceSpool = (spoolId) => {
+    navigateTo('spools');
     setFilterType('All');
     setFilterBrand('All');
     setSearchQuery(spoolId);
     setHighlightedSpoolId(spoolId);
 
-    // Confetti effect!
     confetti({ particleCount: 50, spread: 30, colors: ['#337150', '#a9f4c3', '#ffffff'] });
 
-    // Remove glow after 3.5s
     setTimeout(() => {
       setHighlightedSpoolId(null);
     }, 3500);
-  };
-
-  const handleSaveRfidSpool = async () => {
-    if (!rfidReadPayload) return;
-
-    const colorName = getColorNameFromHex(rfidReadPayload.colour_hex || rfidReadPayload.color_hex);
-    // Reuse existing ID if available, otherwise let the backend generate one
-    const payload = {
-      id: rfidReadPayload.id || undefined,
-      name: `${colorName} ${rfidReadPayload.type || 'PLA'}`,
-      brand: rfidReadPayload.brand || 'Generic',
-      type: rfidReadPayload.type || 'PLA',
-      colourHex: (rfidReadPayload.colour_hex || rfidReadPayload.color_hex) ? `#${rfidReadPayload.colour_hex || rfidReadPayload.color_hex}` : '#7f8c8d',
-      minTemp: parseInt(rfidReadPayload.min_temp) || 200,
-      maxTemp: parseInt(rfidReadPayload.max_temp) || 220,
-      bedMinTemp: parseInt(rfidReadPayload.bed_min_temp) || 50,
-      bedMaxTemp: parseInt(rfidReadPayload.bed_max_temp) || 60,
-      usedPercentage: 0,
-      rfidLinked: !!rfidReadPayload.id,
-      rfidId: rfidReadPayload.id || null,
-      td: rfidReadPayload.td !== undefined && rfidReadPayload.td !== null ? parseFloat(rfidReadPayload.td) : null,
-      notes: rfidReadPayload.notes || ""
-    };
-
-    try {
-      const response = await fetch('/api/spools', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
-      if (response.ok) {
-        const newSpool = await response.json();
-        await fetchSpools();
-
-        if (rfidReadPayload.id) {
-          // Immediately show success for pre-existing linked RFID tags
-          setScannedSpool(newSpool);
-          setRfidReadStatus('success');
-          setTimeout(() => {
-            setIsRfidReadModalOpen(false);
-            handleSurfaceSpool(newSpool.id);
-          }, 1200);
-        } else {
-          // Put the generated spool into active memory and transition state for new tags
-          setActiveNfcSpool(newSpool);
-          setRfidReadStatus('needsWrite');
-        }
-      } else {
-        const errData = await response.json();
-        toast.error(errData.error || 'Failed to save imported spool.');
-      }
-    } catch (error) {
-      console.error('Failed to import RFID spool:', error);
-      toast.error('Network error while importing RFID spool.');
-    }
   };
 
   const handleApplyRfidToForm = () => {
@@ -1032,7 +1153,8 @@ export default function App() {
       td: rfidReadPayload.td !== undefined && rfidReadPayload.td !== null ? String(rfidReadPayload.td) : '',
       notes: rfidReadPayload.notes || '',
       rfidLinked: !!rfidReadPayload.id,
-      rfidId: rfidReadPayload.id || null
+      rfidId: rfidReadPayload.id || null,
+      pendingTagUid: rfidReadPayload._hardwareUid || rfidScannedUid || ''
     };
 
     setRfidFormData(formData);
@@ -1045,63 +1167,20 @@ export default function App() {
     }
   };
 
-  const handleWriteRfidTagFromReader = async () => {
-    if (!activeNfcSpool) return;
-    setRfidReadStatus('scanning'); // Show scanning layout while writing
-
-    try {
-      if (!('NDEFReader' in window)) {
-        throw new Error('Web NFC is not supported on this browser or device.');
-      }
-
-      const ndef = new window.NDEFReader();
-      await ndef.scan();
-
-      const payload = generateOpenSpoolPayload(activeNfcSpool);
-
-      await ndef.write({
-        records: [{
-          recordType: "mime",
-          mediaType: "application/json",
-          data: new TextEncoder().encode(JSON.stringify(payload))
-        }]
-      });
-
-      // Update the database to link the RFID tag now that writing is successful
-      const updateRes = await fetch(`/api/spools/${activeNfcSpool.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rfidLinked: true, rfidId: activeNfcSpool.id })
-      });
-
-      if (updateRes.ok) {
-        await fetchSpools();
-      }
-
-      setRfidReadStatus('success');
-
-      // Auto-close after success and highlight the spool
-      setTimeout(() => {
-        setIsRfidReadModalOpen(false);
-        handleSurfaceSpool(activeNfcSpool.id);
-      }, 1200);
-    } catch (error) {
-      console.error('RFID Write Error:', error);
-      setRfidReadStatus('error');
-      setRfidReadError(error.message || 'An error occurred during tag writing.');
-    }
-  };
-
   // Presets are built server-side from the shared baseline table so that this
   // export and the colour-version export stay in sync. See orca-presets.js.
   const exportOrcaSlicerPresets = async (spoolsToExport) => {
     if (spoolsToExport.length === 0) return;
 
     try {
+      const dbPaths = {};
+      for (const s of spoolsToExport) {
+        if (s.profileDbPath) dbPaths[s.id] = s.profileDbPath;
+      }
       const response = await fetch('/api/spools/orca-export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ spoolIds: spoolsToExport.map(s => s.id) })
+        body: JSON.stringify({ spoolIds: spoolsToExport.map(s => s.id), dbPaths })
       });
       if (!response.ok) {
         const err = await response.json().catch(() => ({}));
@@ -1254,18 +1333,18 @@ export default function App() {
 
       {installPromptEvent && (
         <div style={{
-          position: 'fixed', bottom: '1.25rem', left: '50%', transform: 'translateX(-50%)',
+          position: 'fixed', bottom: 'calc(1.25rem + env(safe-area-inset-bottom, 0px))', left: '50%', transform: 'translateX(-50%)',
           zIndex: 9999, display: 'flex', alignItems: 'center', gap: '0.75rem',
           backgroundColor: 'var(--md-sys-color-surface-container-high)',
           border: '1px solid var(--md-sys-color-outline-variant)',
           borderRadius: 'var(--md-shape-corner-large)',
           padding: '0.75rem 1rem', boxShadow: 'var(--md-sys-elevation-3)',
-          maxWidth: '420px', width: 'calc(100vw - 2.5rem)',
+          maxWidth: '420px', width: 'calc(100vw - 2rem)',
         }}>
           <img src="/icons/icon-192.png" alt="" style={{ width: '36px', height: '36px', borderRadius: '8px', flexShrink: 0 }} />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontWeight: '600', fontSize: '0.875rem' }}>Install SpoolKeep</div>
-            <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.1rem' }}>SpoolKeep operates best as a PWA installed on your desktop. Install it to integrate it into your system and ensure easy access to it.</div>
+            <div style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.1rem' }}>Add SpoolKeep to your home screen for quick access.</div>
           </div>
           <button className="btn btn-primary" style={{ flexShrink: 0, padding: '0.4rem 0.9rem', fontSize: '0.8rem' }} onClick={handleInstallPwa}>Install</button>
           <button onClick={handleDismissInstallPwa} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--md-sys-color-outline)', padding: '0.25rem', flexShrink: 0 }}>
@@ -1278,60 +1357,27 @@ export default function App() {
       <header>
         <div className="logo-section">
           <img
-            src={(theme === 'light') ? '/icons/logo-wordmark-light.png' : '/icons/logo-wordmark-dark.png'}
+            src={isLightTheme ? '/icons/logo-wordmark-light.png' : '/icons/logo-wordmark-dark.png'}
             alt="SpoolKeep"
             style={{ height: '45px', width: 'auto' }}
           />
           {/* Page Tabs */}
-          <div className="nav-tabs" style={{ display: 'flex', gap: '0.25rem', backgroundColor: 'var(--md-sys-color-surface-container-high)', padding: '0.25rem', borderRadius: 'var(--md-shape-corner-full)', border: '1px solid var(--md-sys-color-outline-variant)', marginLeft: '1.5rem' }}>
+          <div className="nav-tabs">
             <button
               className={`nav-tab-btn ${currentPage === 'spools' ? 'active' : ''}`}
               onClick={() => navigateTo('spools')}
-              style={{
-                padding: '0.4rem 1.15rem',
-                borderRadius: 'var(--md-shape-corner-full)',
-                fontSize: '0.85rem',
-                fontWeight: '600',
-                border: 'none',
-                background: currentPage === 'spools' ? 'var(--md-sys-color-primary)' : 'none',
-                color: currentPage === 'spools' ? 'var(--md-sys-color-on-primary)' : 'var(--md-sys-color-outline)',
-                cursor: 'pointer',
-                transition: 'var(--transition-m3)'
-              }}
             >
               Spools
             </button>
             <button
               className={`nav-tab-btn ${currentPage === 'files' ? 'active' : ''}`}
               onClick={() => navigateTo('files')}
-              style={{
-                padding: '0.4rem 1.15rem',
-                borderRadius: 'var(--md-shape-corner-full)',
-                fontSize: '0.85rem',
-                fontWeight: '600',
-                border: 'none',
-                background: currentPage === 'files' ? 'var(--md-sys-color-primary)' : 'none',
-                color: currentPage === 'files' ? 'var(--md-sys-color-on-primary)' : 'var(--md-sys-color-outline)',
-                cursor: 'pointer',
-                transition: 'var(--transition-m3)'
-              }}
             >
               Print Files
             </button>
             <button
               className={`nav-tab-btn ${currentPage === 'printer' ? 'active' : ''}`}
               onClick={() => navigateTo('printer')}
-              style={{
-                padding: '0.4rem 1.15rem',
-                borderRadius: 'var(--md-shape-corner-full)',
-                fontSize: '0.85rem',
-                fontWeight: '600',
-                border: 'none',
-                background: currentPage === 'printer' ? 'var(--md-sys-color-primary)' : 'none',
-                color: currentPage === 'printer' ? 'var(--md-sys-color-on-primary)' : 'var(--md-sys-color-outline)',
-                cursor: 'pointer',
-                transition: 'var(--transition-m3)'
-              }}
             >
               Printer
             </button>
@@ -1352,7 +1398,10 @@ export default function App() {
           <button
             className="btn btn-secondary btn-icon-only"
             style={{ width: '40px', height: '40px', borderRadius: '50%' }}
-            onClick={() => setIsSettingsModalOpen(true)}
+            onClick={() => {
+              fetchSettings({ includeSize: true, applyLiveSort: false });
+              setIsSettingsModalOpen(true);
+            }}
             title="Settings & Statistics"
           >
             <Settings size={18} />
@@ -1716,12 +1765,12 @@ export default function App() {
       </div>
 
       {/* Floating Bulk Actions Bar */}
-      {selectedSpools.size > 0 && (
+      {currentPage === 'spools' && selectedSpools.size > 0 && (
         <div className="bulk-bar">
           <div style={{ display: 'flex', flexDirection: 'column' }}>
             <span style={{ fontWeight: '700', fontSize: '0.95rem' }}>{selectedSpools.size} Spools Selected</span>
           </div>
-          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
             <button className="btn btn-secondary" onClick={() => setSelectedSpools(new Set())}>
               Clear
             </button>
@@ -1773,30 +1822,44 @@ export default function App() {
       {/* RFID NFC Writer Dialog */}
       <RfidWriterModal
         isOpen={isNfcModalOpen}
-        onClose={() => setIsNfcModalOpen(false)}
+        onClose={() => { stopNfcScan(); setIsNfcModalOpen(false); }}
         activeNfcSpool={activeNfcSpool}
+        isNfcSupported={isNfcSupported}
         nfcStatus={nfcStatus}
         nfcErrorMsg={nfcErrorMsg}
         setNfcStatus={setNfcStatus}
         handleWriteNfc={handleWriteNfc}
+        handleLinkNfcUidOnly={handleLinkNfcUidOnly}
         generateOpenSpoolPayload={generateOpenSpoolPayload}
       />
 
       {/* RFID Tag Reader Dialog */}
       <RfidReaderModal
         isOpen={isRfidReadModalOpen}
-        onClose={() => setIsRfidReadModalOpen(false)}
+        onClose={() => { stopNfcScan(); setIsRfidReadModalOpen(false); }}
         rfidReadStatus={rfidReadStatus}
         rfidReadError={rfidReadError}
         rfidReadPayload={rfidReadPayload}
+        rfidScannedUid={rfidScannedUid}
         scannedSpool={scannedSpool}
-        activeNfcSpool={activeNfcSpool}
+        spools={spools}
         isAddEditModalOpen={isAddEditModalOpen}
         startRfidReading={startRfidReading}
         setRfidReadStatus={setRfidReadStatus}
         handleApplyRfidToForm={handleApplyRfidToForm}
-        handleSaveRfidSpool={handleSaveRfidSpool}
-        handleWriteRfidTagFromReader={handleWriteRfidTagFromReader}
+        onLinkUidToExisting={async (spool) => {
+          if (!rfidScannedUid) return;
+          try {
+            const ok = await handleLinkHardwareTag(spool, rfidScannedUid);
+            if (ok) {
+              toast.success(`Linked tag ${rfidScannedUid} to ${spool.name}.`);
+              setIsRfidReadModalOpen(false);
+              handleSurfaceSpool(spool.id);
+            }
+          } catch (err) {
+            toast.error(err.message);
+          }
+        }}
       />
 
       {/* Settings Modal */}
@@ -1810,30 +1873,22 @@ export default function App() {
         onSubmit={handleSaveSettings}
         spools={spools}
         printFiles={printFiles}
-        defaultSpoolSort={sortBy}
-        setDefaultSpoolSort={setSortBy}
-        defaultFilesSort={fileSort}
-        setDefaultFilesSort={setFileSort}
+        defaultSpoolSort={defaultSpoolSort}
+        setDefaultSpoolSort={setDefaultSpoolSort}
+        defaultFilesSort={defaultFilesSort}
+        setDefaultFilesSort={setDefaultFilesSort}
         td1sEnabled={td1sEnabled}
         setTd1sEnabled={setTd1sEnabled}
         spoolmanEnabled={spoolmanEnabled}
         setSpoolmanEnabled={setSpoolmanEnabled}
         printerUrl={printerUrl}
         setPrinterUrl={setPrinterUrl}
-        onLinkPrinter={() => { setIsSettingsModalOpen(false); setIsLinkPrinterModalOpen(true); }}
         dataFolderSize={dataFolderSize}
         onOpenFilamentDefaults={() => {
           setIsSettingsModalOpen(false);
-          // Re-read so the material list reflects spools added this session.
-          fetchSettings();
+          fetchSettings({ applyLiveSort: false });
           navigateTo('filament-defaults');
         }}
-      />
-
-      <LinkPrinterModal
-        isOpen={isLinkPrinterModalOpen}
-        onClose={() => setIsLinkPrinterModalOpen(false)}
-        onLinked={() => fetchSpools()}
       />
 
       <ModelDetailsModal

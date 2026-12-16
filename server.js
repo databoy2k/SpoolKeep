@@ -5,8 +5,11 @@ const cheerio = require('cheerio');
 const fs = require('fs-extra');
 const path = require('path');
 const crypto = require('crypto');
+const dns = require('dns').promises;
+const net = require('net');
 const multer = require('multer');
 const AdmZip = require('adm-zip');
+const { createSpoolsStore, writeJsonAtomic, withFileLock } = require('./db-store');
 const spoolmanApi = require('./spoolman-api');
 const printerLink = require('./printer-link');
 const orcaPresets = require('./orca-presets');
@@ -20,6 +23,7 @@ const LOG_FILE = path.join(__dirname, 'data', 'spoolkeep.log');
 const PRINT_FILES_FILE = path.join(__dirname, 'data', 'print_files.json');
 const SPOOLMAN_FIELDS_FILE = path.join(__dirname, 'data', 'spoolman_fields.json');
 const UPLOADS_DIR = path.join(__dirname, 'data', 'uploads');
+const spoolsStore = createSpoolsStore(DB_FILE);
 
 // Multer configuration for file uploads
 const storage = multer.diskStorage({
@@ -88,23 +92,61 @@ function colourDistance(hex1, hex2) {
   return Math.sqrt((LIGHTNESS_WEIGHT * (a.L - b.L)) ** 2 + (a.a - b.a) ** 2 + (a.b - b.b) ** 2);
 }
 
-// Log to both console and file
+// Log to both console and file with simple size-based rotation (5 MB cap)
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+let logWriteCount = 0;
+
 function logMsg(level, message, error = null) {
   const timestamp = new Date().toISOString();
   const errorSuffix = error ? ` | Error: ${error.stack || error.message || error}` : '';
   const logLine = `[${timestamp}] [${level}] ${message}${errorSuffix}\n`;
   console.log(logLine.trim());
-  
-  fs.appendFile(LOG_FILE, logLine).catch(err => {
-    console.error('Logging to file failed:', err.message);
-  });
+
+  logWriteCount += 1;
+  const checkRotate = (logWriteCount % 100 === 0)
+    ? fs.stat(LOG_FILE).then(st => {
+        if (st.size > MAX_LOG_BYTES) {
+          return fs.move(LOG_FILE, `${LOG_FILE}.1`, { overwrite: true });
+        }
+      }).catch(() => {})
+    : Promise.resolve();
+
+  checkRotate
+    .then(() => fs.appendFile(LOG_FILE, logLine))
+    .catch(err => {
+      console.error('Logging to file failed:', err.message);
+    });
 }
 
-app.use(cors());
-app.use(express.json({ limit: '10mb' })); // Increase JSON body limit for photo upload base64 payloads
-
-// Request logger middleware
+// Restrict cross-origin access on internal UI/printer-control routes while
+// keeping Spoolman (/api/v1/*) and HueForge (/hueforge/*) open for external clients.
+const ALLOWED_CORS_ORIGINS = new Set(
+  String(process.env.CORS_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean)
+);
 app.use((req, res, next) => {
+  if (req.path.startsWith('/api/v1') || req.path.startsWith('/hueforge')) {
+    return cors()(req, res, next);
+  }
+  return cors({
+    origin(origin, cb) {
+      if (!origin) return cb(null, true); // same-origin / non-browser clients
+      const host = req.headers.host;
+      if (host && (origin === `http://${host}` || origin === `https://${host}`)) {
+        return cb(null, true);
+      }
+      if (ALLOWED_CORS_ORIGINS.has(origin)) return cb(null, true);
+      return cb(null, false);
+    }
+  })(req, res, next);
+});
+app.use(express.json({ limit: '10mb' }));
+
+// Request logger middleware (skip high-frequency polling noise)
+const QUIET_LOG_PREFIXES = ['/api/printer/screen/snapshot', '/api/printer/lanes', '/api/v1/health'];
+app.use((req, res, next) => {
+  if (QUIET_LOG_PREFIXES.some(p => req.path.startsWith(p))) {
+    return next();
+  }
   const start = Date.now();
   res.on('finish', () => {
     const duration = Date.now() - start;
@@ -119,43 +161,39 @@ async function initDb() {
   await fs.ensureDir(UPLOADS_DIR);
   
   if (!(await fs.pathExists(DB_FILE))) {
-    await fs.writeJson(DB_FILE, []);
+    await writeJsonAtomic(DB_FILE, []);
   } else {
-    // Migrate existing spools from colorHex to colourHex
     try {
-      const spools = await fs.readJson(DB_FILE);
-      let migrated = false;
-      spools.forEach(spool => {
-        if (spool.colorHex !== undefined && spool.colourHex === undefined) {
-          spool.colourHex = spool.colorHex;
-          delete spool.colorHex;
-          migrated = true;
+      await spoolsStore.withLock(async (spools, { markDirty }) => {
+        let migrated = false;
+        spools.forEach(spool => {
+          if (spool.colorHex !== undefined && spool.colourHex === undefined) {
+            spool.colourHex = spool.colorHex;
+            delete spool.colorHex;
+            migrated = true;
+          }
+        });
+        if (migrated) {
+          markDirty();
+          logMsg('INFO', 'Database migrated to use Canadian spelling (colourHex)');
         }
       });
-      // Ensure Spoolman-compatibility fields (spoolmanId, cardUids, netWeight, usedWeight)
-      if (spoolmanApi.migrateSpoolsForSpoolman(spools)) {
-        migrated = true;
-        logMsg('INFO', 'Database migrated with Spoolman-compatibility fields');
-      }
-      if (migrated) {
-        await fs.writeJson(DB_FILE, spools);
-        logMsg('INFO', 'Database migrated to use Canadian spelling (colourHex)');
-      }
+      await spoolmanApi.migrateSpoolsForSpoolman(DB_FILE, logMsg, spoolsStore);
     } catch (err) {
       logMsg('ERROR', 'Failed to migrate spools database', err);
     }
   }
 
   if (!(await fs.pathExists(SPOOLMAN_FIELDS_FILE))) {
-    await fs.writeJson(SPOOLMAN_FIELDS_FILE, { spool: [], filament: [], vendor: [] });
+    await writeJsonAtomic(SPOOLMAN_FIELDS_FILE, { spool: {}, filament: {}, vendor: {} });
   }
 
   if (!(await fs.pathExists(PRINT_FILES_FILE))) {
-    await fs.writeJson(PRINT_FILES_FILE, []);
+    await writeJsonAtomic(PRINT_FILES_FILE, []);
   }
 
   if (!(await fs.pathExists(SETTINGS_FILE))) {
-    await fs.writeJson(SETTINGS_FILE, { geminiApiKey: '' });
+    await writeJsonAtomic(SETTINGS_FILE, { geminiApiKey: '' });
   }
 
   // Cache the Spoolman API toggle (default enabled) and printer URL
@@ -233,12 +271,7 @@ function decryptKey(cipherText) {
 
 // Generate Alphanumeric Spool ID
 function generateId() {
-  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-  let result = '';
-  for (let i = 0; i < 6; i++) {
-    result += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return `sp_${result}`;
+  return `sp_${crypto.randomBytes(4).toString('hex')}`;
 }
 
 function extractFilamentDetails(html, url) {
@@ -398,9 +431,21 @@ function extractFilamentDetails(html, url) {
 // REST APIs
 
 // 1. Spools CRUD
+function parseFiniteInt(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseFiniteFloat(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = parseFloat(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 app.get('/api/spools', async (_req, res) => {
   try {
-    const spools = await fs.readJson(DB_FILE);
+    const spools = await spoolsStore.read();
     res.json(spools);
   } catch (error) {
     res.status(500).json({ error: 'Failed to read spools database' });
@@ -409,37 +454,66 @@ app.get('/api/spools', async (_req, res) => {
 
 app.post('/api/spools', async (req, res) => {
   try {
-    const spools = await fs.readJson(DB_FILE);
-    const newSpool = {
-      id: req.body.id || generateId(),
-      name: req.body.name || 'Unnamed Spool',
-      brand: req.body.brand || 'Generic',
-      type: req.body.type || 'PLA',
-      colourHex: req.body.colourHex || req.body.colorHex || '#7f8c8d',
-      minTemp: parseInt(req.body.minTemp) || 200,
-      maxTemp: parseInt(req.body.maxTemp) || 220,
-      bedMinTemp: parseInt(req.body.bedMinTemp) || 50,
-      bedMaxTemp: parseInt(req.body.bedMaxTemp) || 60,
-      usedPercentage: parseInt(req.body.usedPercentage) || 0,
-      rfidLinked: req.body.rfidLinked || false,
-      rfidId: req.body.rfidId || null,
-      exportedToOrca: req.body.exportedToOrca || false,
-      td: req.body.td !== undefined && req.body.td !== null && req.body.td !== '' ? parseFloat(req.body.td) : null,
-      notes: req.body.notes || '',
-      stock: req.body.stock !== undefined ? parseInt(req.body.stock) : 1,
-      opened: req.body.opened !== undefined ? !!req.body.opened : false,
-      dateOpened: req.body.dateOpened || null,
-      dateAdded: req.body.dateAdded || new Date().toISOString(),
-      // Spoolman-compatibility fields (used by the printer's SpoolLink integration)
-      spoolmanId: spoolmanApi.nextSpoolmanId(spools),
-      cardUids: [],
-      netWeight: parseFloat(req.body.netWeight) > 0 ? parseFloat(req.body.netWeight) : 1000
-    };
-    newSpool.usedWeight = (newSpool.usedPercentage / 100) * newSpool.netWeight;
-    spools.push(newSpool);
-    await fs.writeJson(DB_FILE, spools);
-    spoolmanApi.broadcastSpoolEvent('added', newSpool);
-    res.status(201).json(newSpool);
+    const outcome = await spoolsStore.withLock(async (spools, { markDirty }) => {
+      const requestedId = req.body.id ? String(req.body.id).trim() : null;
+      if (requestedId && spools.some(s => s.id === requestedId)) {
+        return { duplicate: true };
+      }
+
+      const netWeight = parseFiniteFloat(req.body.netWeight, 1000);
+      const safeNet = netWeight > 0 ? netWeight : 1000;
+      const usedPercentage = Math.max(0, Math.min(100, parseFiniteInt(req.body.usedPercentage, 0)));
+      const rawUsedWeight = parseFiniteFloat(req.body.usedWeight, null);
+      const usedWeight = rawUsedWeight !== null && rawUsedWeight >= 0
+        ? rawUsedWeight
+        : (usedPercentage / 100) * safeNet;
+      const rawTare = parseFiniteFloat(req.body.spoolWeight, null);
+      const rawStock = parseFiniteInt(req.body.stock, 1);
+
+      const newSpool = {
+        id: requestedId || generateId(),
+        name: req.body.name || 'Unnamed Spool',
+        brand: req.body.brand || 'Generic',
+        type: req.body.type || 'PLA',
+        colourHex: req.body.colourHex || req.body.colorHex || '#7f8c8d',
+        minTemp: parseFiniteInt(req.body.minTemp, 200),
+        maxTemp: parseFiniteInt(req.body.maxTemp, 220),
+        bedMinTemp: parseFiniteInt(req.body.bedMinTemp, 50),
+        bedMaxTemp: parseFiniteInt(req.body.bedMaxTemp, 60),
+        usedPercentage: Math.max(0, Math.min(100, Math.round((usedWeight / safeNet) * 100))),
+        rfidLinked: Boolean(req.body.rfidLinked),
+        rfidId: req.body.rfidId || null,
+        exportedToOrca: Boolean(req.body.exportedToOrca),
+        profileDbPath: req.body.profileDbPath || null,
+        td: parseFiniteFloat(req.body.td, null),
+        notes: req.body.notes || '',
+        stock: Math.max(0, rawStock),
+        opened: Boolean(req.body.opened),
+        dateOpened: req.body.dateOpened || null,
+        lastUsed: null,
+        dateAdded: req.body.dateAdded || new Date().toISOString(),
+        spoolmanId: spoolmanApi.nextSpoolmanId(spools),
+        tags: [],
+        cardUids: [],
+        extra: {},
+        archived: Boolean(req.body.archived),
+        location: req.body.location || null,
+        lotNr: req.body.lotNr || null,
+        price: parseFiniteFloat(req.body.price, null),
+        netWeight: safeNet,
+        spoolWeight: rawTare !== null && rawTare >= 0 ? rawTare : null,
+        usedWeight,
+      };
+      spools.push(newSpool);
+      markDirty();
+      return { newSpool };
+    });
+
+    if (outcome.duplicate) {
+      return res.status(409).json({ error: `A spool with ID '${req.body.id}' already exists.` });
+    }
+    spoolmanApi.broadcastSpoolEvent('added', outcome.newSpool);
+    res.status(201).json(outcome.newSpool);
   } catch (error) {
     res.status(500).json({ error: 'Failed to save spool' });
   }
@@ -447,45 +521,82 @@ app.post('/api/spools', async (req, res) => {
 
 app.put('/api/spools/:id', async (req, res) => {
   try {
-    const spools = await fs.readJson(DB_FILE);
-    const index = spools.findIndex(s => s.id === req.params.id);
-    if (index === -1) {
+    const outcome = await spoolsStore.withLock(async (spools, { markDirty }) => {
+      const index = spools.findIndex(s => s.id === req.params.id);
+      if (index === -1) return { notFound: true };
+
+      const prev = spools[index];
+      const nextNet = parseFiniteFloat(req.body.netWeight, prev.netWeight > 0 ? prev.netWeight : 1000);
+      const safeNet = nextNet > 0 ? nextNet : 1000;
+      const nextStock = req.body.stock !== undefined
+        ? Math.max(0, parseFiniteInt(req.body.stock, prev.stock !== undefined ? prev.stock : 1))
+        : (prev.stock !== undefined ? prev.stock : 1);
+
+      let nextSpoolWeight = prev.spoolWeight ?? null;
+      if (req.body.spoolWeight !== undefined) {
+        if (req.body.spoolWeight === null || req.body.spoolWeight === '') {
+          nextSpoolWeight = null;
+        } else {
+          const parsedTare = parseFiniteFloat(req.body.spoolWeight, null);
+          if (parsedTare !== null && parsedTare >= 0) nextSpoolWeight = parsedTare;
+        }
+      }
+
+      // Preserve gram-level Moonraker usedWeight unless the caller explicitly sent
+      // usedWeight or actually changed usedPercentage from its stored value.
+      let nextUsedWeight = parseFiniteFloat(prev.usedWeight, ((prev.usedPercentage || 0) / 100) * safeNet);
+      let nextUsedPercentage = prev.usedPercentage ?? 0;
+
+      if (req.body.usedWeight !== undefined && req.body.usedWeight !== null && req.body.usedWeight !== '') {
+        const uw = parseFiniteFloat(req.body.usedWeight, nextUsedWeight);
+        nextUsedWeight = Math.max(0, uw);
+        nextUsedPercentage = Math.max(0, Math.min(100, Math.round((nextUsedWeight / safeNet) * 100)));
+      } else if (req.body.usedPercentage !== undefined) {
+        const up = Math.max(0, Math.min(100, parseFiniteInt(req.body.usedPercentage, nextUsedPercentage)));
+        if (up !== prev.usedPercentage) {
+          nextUsedPercentage = up;
+          nextUsedWeight = (up / 100) * safeNet;
+        }
+      } else if (req.body.netWeight !== undefined && safeNet !== prev.netWeight) {
+        nextUsedPercentage = Math.max(0, Math.min(100, Math.round((nextUsedWeight / safeNet) * 100)));
+      }
+
+      spools[index] = {
+        ...prev,
+        name: req.body.name || prev.name,
+        brand: req.body.brand || prev.brand,
+        type: req.body.type || prev.type,
+        colourHex: req.body.colourHex !== undefined ? req.body.colourHex : (req.body.colorHex !== undefined ? req.body.colorHex : (prev.colourHex || prev.colorHex)),
+        minTemp: req.body.minTemp !== undefined ? parseFiniteInt(req.body.minTemp, prev.minTemp) : prev.minTemp,
+        maxTemp: req.body.maxTemp !== undefined ? parseFiniteInt(req.body.maxTemp, prev.maxTemp) : prev.maxTemp,
+        bedMinTemp: req.body.bedMinTemp !== undefined ? parseFiniteInt(req.body.bedMinTemp, prev.bedMinTemp) : prev.bedMinTemp,
+        bedMaxTemp: req.body.bedMaxTemp !== undefined ? parseFiniteInt(req.body.bedMaxTemp, prev.bedMaxTemp) : prev.bedMaxTemp,
+        usedPercentage: nextUsedPercentage,
+        usedWeight: nextUsedWeight,
+        netWeight: safeNet,
+        spoolWeight: nextSpoolWeight,
+        archived: req.body.archived !== undefined ? Boolean(req.body.archived) : Boolean(prev.archived),
+        profileDbPath: req.body.profileDbPath !== undefined ? (req.body.profileDbPath || null) : (prev.profileDbPath || null),
+        rfidLinked: req.body.rfidLinked !== undefined ? Boolean(req.body.rfidLinked) : prev.rfidLinked,
+        rfidId: req.body.rfidId !== undefined ? req.body.rfidId : prev.rfidId,
+        exportedToOrca: req.body.exportedToOrca !== undefined ? Boolean(req.body.exportedToOrca) : prev.exportedToOrca,
+        td: req.body.td !== undefined ? parseFiniteFloat(req.body.td, null) : prev.td,
+        notes: req.body.notes !== undefined ? req.body.notes : prev.notes,
+        stock: nextStock,
+        opened: req.body.opened !== undefined ? Boolean(req.body.opened) : Boolean(prev.opened),
+        dateOpened: req.body.dateOpened !== undefined ? req.body.dateOpened : (prev.dateOpened || null),
+        dateAdded: req.body.dateAdded !== undefined ? req.body.dateAdded : (prev.dateAdded || new Date().toISOString()),
+      };
+
+      markDirty();
+      return { updated: spools[index] };
+    });
+
+    if (outcome.notFound) {
       return res.status(404).json({ error: 'Spool not found' });
     }
-
-    spools[index] = {
-      ...spools[index],
-      name: req.body.name || spools[index].name,
-      brand: req.body.brand || spools[index].brand,
-      type: req.body.type || spools[index].type,
-      colourHex: req.body.colourHex !== undefined ? req.body.colourHex : (req.body.colorHex !== undefined ? req.body.colorHex : (spools[index].colourHex || spools[index].colorHex)),
-      minTemp: req.body.minTemp !== undefined ? parseInt(req.body.minTemp) : spools[index].minTemp,
-      maxTemp: req.body.maxTemp !== undefined ? parseInt(req.body.maxTemp) : spools[index].maxTemp,
-      bedMinTemp: req.body.bedMinTemp !== undefined ? parseInt(req.body.bedMinTemp) : spools[index].bedMinTemp,
-      bedMaxTemp: req.body.bedMaxTemp !== undefined ? parseInt(req.body.bedMaxTemp) : spools[index].bedMaxTemp,
-      usedPercentage: req.body.usedPercentage !== undefined ? parseInt(req.body.usedPercentage) : spools[index].usedPercentage,
-      rfidLinked: req.body.rfidLinked !== undefined ? req.body.rfidLinked : spools[index].rfidLinked,
-      rfidId: req.body.rfidId !== undefined ? req.body.rfidId : spools[index].rfidId,
-      exportedToOrca: req.body.exportedToOrca !== undefined ? req.body.exportedToOrca : spools[index].exportedToOrca,
-      td: req.body.td !== undefined ? (req.body.td !== null && req.body.td !== '' ? parseFloat(req.body.td) : null) : spools[index].td,
-      notes: req.body.notes !== undefined ? req.body.notes : spools[index].notes,
-      stock: req.body.stock !== undefined ? parseInt(req.body.stock) : (spools[index].stock !== undefined ? spools[index].stock : 1),
-      opened: req.body.opened !== undefined ? !!req.body.opened : (spools[index].opened !== undefined ? !!spools[index].opened : false),
-      dateOpened: req.body.dateOpened !== undefined ? req.body.dateOpened : (spools[index].dateOpened || null),
-      dateAdded: req.body.dateAdded !== undefined ? req.body.dateAdded : (spools[index].dateAdded || new Date().toISOString()),
-      netWeight: parseFloat(req.body.netWeight) > 0 ? parseFloat(req.body.netWeight)
-        : (parseFloat(spools[index].netWeight) > 0 ? parseFloat(spools[index].netWeight) : 1000)
-    };
-
-    // Keep usedWeight (grams, used by Spoolman usage tracking) in sync when
-    // the user edits usedPercentage or the spool's net weight from the UI.
-    if (req.body.usedPercentage !== undefined || req.body.netWeight !== undefined) {
-      spools[index].usedWeight = (spools[index].usedPercentage / 100) * spools[index].netWeight;
-    }
-
-    await fs.writeJson(DB_FILE, spools);
-    spoolmanApi.broadcastSpoolEvent('updated', spools[index]);
-    res.json(spools[index]);
+    spoolmanApi.broadcastSpoolEvent('updated', outcome.updated);
+    res.json(outcome.updated);
   } catch (error) {
     res.status(500).json({ error: 'Failed to update spool' });
   }
@@ -493,13 +604,16 @@ app.put('/api/spools/:id', async (req, res) => {
 
 app.delete('/api/spools/:id', async (req, res) => {
   try {
-    let spools = await fs.readJson(DB_FILE);
-    const deletedSpool = spools.find(s => s.id === req.params.id);
-    spools = spools.filter(s => s.id !== req.params.id);
+    const deletedSpool = await spoolsStore.withLock(async (spools, { markDirty }) => {
+      const idx = spools.findIndex(s => s.id === req.params.id);
+      if (idx === -1) return null;
+      const [removed] = spools.splice(idx, 1);
+      markDirty();
+      return removed;
+    });
     if (!deletedSpool) {
       return res.status(404).json({ error: 'Spool not found' });
     }
-    await fs.writeJson(DB_FILE, spools);
     spoolmanApi.broadcastSpoolEvent('deleted', deletedSpool);
     res.json({ success: true });
   } catch (error) {
@@ -513,10 +627,17 @@ app.post('/api/spools/bulk-delete', async (req, res) => {
     if (!Array.isArray(ids)) {
       return res.status(400).json({ error: 'IDs must be an array' });
     }
-    let spools = await fs.readJson(DB_FILE);
-    const deletedSpools = spools.filter(s => ids.includes(s.id));
-    spools = spools.filter(s => !ids.includes(s.id));
-    await fs.writeJson(DB_FILE, spools);
+    const deletedSpools = await spoolsStore.withLock(async (spools, { markDirty }) => {
+      const removed = [];
+      for (let i = spools.length - 1; i >= 0; i -= 1) {
+        if (ids.includes(spools[i].id)) {
+          removed.push(spools[i]);
+          spools.splice(i, 1);
+        }
+      }
+      if (removed.length) markDirty();
+      return removed;
+    });
     deletedSpools.forEach(s => spoolmanApi.broadcastSpoolEvent('deleted', s));
     res.json({ success: true });
   } catch (error) {
@@ -524,45 +645,93 @@ app.post('/api/spools/bulk-delete', async (req, res) => {
   }
 });
 
-// Spoolman-compatible API (/api/v1/*) — lets the Snapmaker U1 extended
-// firmware's Spoolman/SpoolLink integration connect to SpoolKeep directly.
+// Spoolman v0.27.1 compatible API (/api/v1/*)
 spoolmanApi.registerSpoolmanApi(app, {
   dbFile: DB_FILE,
+  spoolsStore,
   fieldsFile: SPOOLMAN_FIELDS_FILE,
   dataDir: path.join(__dirname, 'data'),
   logMsg,
   isEnabled: () => spoolmanEnabled
 });
 
-// Automatic spool linking against a connected printer's Moonraker/SpoolLink.
+// Automatic spool linking & printer control via Moonraker
 printerLink.registerPrinterLinkApi(app, {
   dbFile: DB_FILE,
+  spoolsStore,
   logMsg,
   axios,
   getPrinterUrl: () => printerUrl,
-  // Linking stores the lane's RFID card UID on the spool; tell any connected
-  // Spoolman client (the printer) about the change.
   onSpoolUpdated: (spool) => spoolmanApi.broadcastSpoolEvent('updated', spool)
 });
 
-// 2. Web Scraper
+// 2. Web Scraper (with SSRF guard)
+function isPrivateOrLocalIp(ip) {
+  if (!ip) return true;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    return false;
+  }
+  const lower = ip.toLowerCase();
+  return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80') || lower.startsWith('::ffff:127.') || lower.startsWith('::ffff:10.') || lower.startsWith('::ffff:192.168.');
+}
+
+async function assertPublicHttpUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl));
+  } catch {
+    throw new Error('Invalid URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only http and https URLs are supported');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Private or local addresses cannot be scraped');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrLocalIp(host)) throw new Error('Private IP addresses cannot be scraped');
+    return parsed.toString();
+  }
+  const records = await dns.lookup(host, { all: true });
+  if (!records.length || records.some(r => isPrivateOrLocalIp(r.address))) {
+    throw new Error('Target host resolves to a private IP address');
+  }
+  return parsed.toString();
+}
+
 app.post('/api/scrape', async (req, res) => {
   const { url } = req.body;
   if (!url) {
     return res.status(400).json({ error: 'URL is required' });
   }
 
+  let safeUrl;
   try {
-    const response = await axios.get(url, {
+    safeUrl = await assertPublicHttpUrl(url);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+
+  try {
+    const response = await axios.get(safeUrl, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.5'
       },
-      timeout: 10000
+      timeout: 10000,
+      maxContentLength: 5 * 1024 * 1024,
+      maxRedirects: 3,
     });
 
-    const details = extractFilamentDetails(response.data, url);
+    const details = extractFilamentDetails(response.data, safeUrl);
     res.json(details);
   } catch (error) {
     logMsg('ERROR', 'Scrape error', error);
@@ -573,12 +742,8 @@ app.post('/api/scrape', async (req, res) => {
   }
 });
 
-// Which baseline materials are worth showing on the filament defaults page:
-// the ones the inventory actually uses, mapped through the same type aliases the
-// exporter uses, plus any that already carry an override so a stale one can
-// still be found and reset.
 async function getFilamentTypesInUse(settings) {
-  const spools = await fs.readJson(DB_FILE).catch(() => []);
+  const spools = await spoolsStore.read();
   const inUse = new Set(spools.map(s => orcaPresets.resolveType(s.type)));
   for (const type of Object.keys(settings.filamentBaselineOverrides || {})) {
     inUse.add(type);
@@ -587,7 +752,7 @@ async function getFilamentTypesInUse(settings) {
 }
 
 // 2.5 Settings, Web Search, and Photo OCR APIs
-app.get('/api/settings', async (_req, res) => {
+app.get('/api/settings', async (req, res) => {
   try {
     const settings = await fs.readJson(SETTINGS_FILE);
     const envKey = process.env.GEMINI_API_KEY;
@@ -606,7 +771,7 @@ app.get('/api/settings', async (_req, res) => {
         : '...';
     }
 
-    res.json({
+    const payload = {
       geminiApiKey: maskedKey,
       hasGeminiKey,
       isEnvOverridden,
@@ -621,8 +786,11 @@ app.get('/api/settings', async (_req, res) => {
       filamentBaselineOverrides: settings.filamentBaselineOverrides || {},
       presetGlobals: { ...orcaPresets.PRESET_GLOBALS, ...(settings.presetGlobals || {}) },
       curatedFields: orcaPresets.CURATED_FIELDS,
-      dataFolderSize: await getDataDirSize(path.join(__dirname, 'data'))
-    });
+    };
+    if (req.query.includeSize === '1' || req.query.includeSize === 'true') {
+      payload.dataFolderSize = await getDataDirSize(path.join(__dirname, 'data'));
+    }
+    res.json(payload);
   } catch (error) {
     res.status(500).json({ error: 'Failed to read settings' });
   }
@@ -630,49 +798,35 @@ app.get('/api/settings', async (_req, res) => {
 
 app.post('/api/settings', async (req, res) => {
   try {
-    const settings = await fs.readJson(SETTINGS_FILE);
     const envKey = process.env.GEMINI_API_KEY;
     const isEnvOverridden = !!envKey;
-    
-    if (!isEnvOverridden) {
-      const newKey = req.body.geminiApiKey;
-      if (newKey !== undefined) {
-        if (newKey === '') {
-          settings.geminiApiKey = '';
-        } else if (!newKey.includes('...')) {
-          settings.geminiApiKey = encryptKey(newKey);
+
+    const settings = await withFileLock(SETTINGS_FILE, async () => {
+      const current = await fs.readJson(SETTINGS_FILE).catch(() => ({}));
+      if (!isEnvOverridden) {
+        const newKey = req.body.geminiApiKey;
+        if (newKey !== undefined) {
+          if (newKey === '') {
+            current.geminiApiKey = '';
+          } else if (!newKey.includes('...')) {
+            current.geminiApiKey = encryptKey(newKey);
+          }
         }
       }
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
+      if (req.body.defaultSpoolSort !== undefined) current.defaultSpoolSort = req.body.defaultSpoolSort;
+      if (req.body.defaultFilesSort !== undefined) current.defaultFilesSort = req.body.defaultFilesSort;
+      if (req.body.td1sEnabled !== undefined) current.td1sEnabled = !!req.body.td1sEnabled;
+      if (req.body.filamentBaselineOverrides !== undefined) current.filamentBaselineOverrides = req.body.filamentBaselineOverrides || {};
+      if (req.body.presetGlobals !== undefined) current.presetGlobals = req.body.presetGlobals || {};
+      if (req.body.profileDbEnabled !== undefined) current.profileDbEnabled = !!req.body.profileDbEnabled;
+      if (req.body.spoolmanEnabled !== undefined) current.spoolmanEnabled = !!req.body.spoolmanEnabled;
+      if (req.body.printerUrl !== undefined) current.printerUrl = String(req.body.printerUrl || '').trim();
 
-    if (req.body.defaultSpoolSort !== undefined) {
-      settings.defaultSpoolSort = req.body.defaultSpoolSort;
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
-    if (req.body.defaultFilesSort !== undefined) {
-      settings.defaultFilesSort = req.body.defaultFilesSort;
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
-    if (req.body.td1sEnabled !== undefined) {
-      settings.td1sEnabled = !!req.body.td1sEnabled;
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
-    if (req.body.filamentBaselineOverrides !== undefined) {
-      settings.filamentBaselineOverrides = req.body.filamentBaselineOverrides || {};
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
-    if (req.body.presetGlobals !== undefined) {
-      settings.presetGlobals = req.body.presetGlobals || {};
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
-    if (req.body.profileDbEnabled !== undefined) {
-      settings.profileDbEnabled = !!req.body.profileDbEnabled;
-      await fs.writeJson(SETTINGS_FILE, settings);
-    }
+      await writeJsonAtomic(SETTINGS_FILE, current);
+      return current;
+    });
+
     if (req.body.spoolmanEnabled !== undefined) {
-      settings.spoolmanEnabled = !!req.body.spoolmanEnabled;
-      await fs.writeJson(SETTINGS_FILE, settings);
       const wasEnabled = spoolmanEnabled;
       spoolmanEnabled = settings.spoolmanEnabled;
       if (wasEnabled && !spoolmanEnabled) {
@@ -683,8 +837,6 @@ app.post('/api/settings', async (req, res) => {
       }
     }
     if (req.body.printerUrl !== undefined) {
-      settings.printerUrl = String(req.body.printerUrl || '').trim();
-      await fs.writeJson(SETTINGS_FILE, settings);
       printerUrl = settings.printerUrl;
     }
 
@@ -922,9 +1074,12 @@ app.get('/api/openfilament/search', async (req, res) => {
   }
 });
 
+const OFDB_SLUG_RE = /^[a-zA-Z0-9._-]+$/;
+
 app.get('/api/openfilament/brand/:slug', async (req, res) => {
+  if (!OFDB_SLUG_RE.test(req.params.slug)) return res.status(400).json({ error: 'Invalid brand slug' });
   try {
-    const response = await axios.get(`https://openfilamentcollective.github.io/open-filament-database/api/v1/brands/${req.params.slug}/index.json`);
+    const response = await axios.get(`https://openfilamentcollective.github.io/open-filament-database/api/v1/brands/${encodeURIComponent(req.params.slug)}/index.json`);
     res.json(response.data);
   } catch (error) {
     res.status(500).json({ error: `Failed to fetch brand ${req.params.slug} details`, details: error.message });
@@ -932,8 +1087,11 @@ app.get('/api/openfilament/brand/:slug', async (req, res) => {
 });
 
 app.get('/api/openfilament/brand/:slug/material/:materialSlug', async (req, res) => {
+  if (!OFDB_SLUG_RE.test(req.params.slug) || !OFDB_SLUG_RE.test(req.params.materialSlug)) {
+    return res.status(400).json({ error: 'Invalid slug' });
+  }
   try {
-    const response = await axios.get(`https://openfilamentcollective.github.io/open-filament-database/api/v1/brands/${req.params.slug}/materials/${req.params.materialSlug}/index.json`);
+    const response = await axios.get(`https://openfilamentcollective.github.io/open-filament-database/api/v1/brands/${encodeURIComponent(req.params.slug)}/materials/${encodeURIComponent(req.params.materialSlug)}/index.json`);
     res.json(response.data);
   } catch (error) {
     res.status(500).json({ error: `Failed to fetch material ${req.params.materialSlug} details`, details: error.message });
@@ -941,8 +1099,11 @@ app.get('/api/openfilament/brand/:slug/material/:materialSlug', async (req, res)
 });
 
 app.get('/api/openfilament/brand/:slug/material/:materialSlug/filament/:filamentSlug', async (req, res) => {
+  if (!OFDB_SLUG_RE.test(req.params.slug) || !OFDB_SLUG_RE.test(req.params.materialSlug) || !OFDB_SLUG_RE.test(req.params.filamentSlug)) {
+    return res.status(400).json({ error: 'Invalid slug' });
+  }
   try {
-    const response = await axios.get(`https://openfilamentcollective.github.io/open-filament-database/api/v1/brands/${req.params.slug}/materials/${req.params.materialSlug}/filaments/${req.params.filamentSlug}/index.json`);
+    const response = await axios.get(`https://openfilamentcollective.github.io/open-filament-database/api/v1/brands/${encodeURIComponent(req.params.slug)}/materials/${encodeURIComponent(req.params.materialSlug)}/filaments/${encodeURIComponent(req.params.filamentSlug)}/index.json`);
     res.json(response.data);
   } catch (error) {
     res.status(500).json({ error: `Failed to fetch filament ${req.params.filamentSlug} details`, details: error.message });
@@ -980,8 +1141,8 @@ async function apply3MFColourPatch(zip, cv, spoolsDb) {
       if (n === 'filament_colour') { $(elem).text(colourValues); colourFound = true; }
       if (n === 'filament_type')   { $(elem).text(typeValues);   typeFound  = true; }
     });
-    if (!colourFound) $('model').append(`<metadata name="filament_colour">${colourValues}</metadata>`);
-    if (!typeFound)   $('model').append(`<metadata name="filament_type">${typeValues}</metadata>`);
+    if (!colourFound) $('model').append($('<metadata>').attr('name', 'filament_colour').text(colourValues));
+    if (!typeFound)   $('model').append($('<metadata>').attr('name', 'filament_type').text(typeValues));
     zip.updateFile('3D/3dmodel.model', Buffer.from($.xml()));
   }
 
@@ -1531,51 +1692,64 @@ app.get('/api/print-files/:id/colour-versions/:cvId/orca-export', async (req, re
     if (!cv) return res.status(404).json({ error: 'Colour version not found.' });
     if (!cv.filaments?.length) return res.status(400).json({ error: 'Colour version has no filament assignments.' });
 
+    const spools = await spoolsStore.read();
+    const spoolById = new Map(spools.map(s => [s.id, s]));
     const presetOptions = await getPresetOptions();
     const zip = new AdmZip();
     const slotLines = [];
 
     for (const fil of cv.filaments) {
-      const presetName = `SK ${fil.brand} ${fil.name}`.slice(0, 64);
+      const matched = fil.matchedSpoolId ? spoolById.get(fil.matchedSpoolId) : null;
+      let dbSettings;
+      let dbMeta;
+      if (matched?.profileDbPath) {
+        try {
+          const prof = await profileDb.fetchProfile(matched.profileDbPath);
+          dbSettings = prof.settings;
+          dbMeta = { variant: prof.variant, printerVendor: prof.printerVendor };
+        } catch (err) {
+          logMsg('WARNING', `Could not apply profile DB match for spool ${matched.id}`, err);
+        }
+      }
+      const presetName = orcaPresets.sanitizePresetName(`SK ${fil.brand} ${fil.name}`.slice(0, 64));
       const preset = orcaPresets.buildFilamentPreset({
-        brand: fil.brand,
-        name: fil.name,
-        type: fil.type,
-        colourHex: normalizeHex(fil.colorHex) || '#ffffff',
-        minTemp: fil.minTemp,
-        maxTemp: fil.maxTemp,
-        bedMaxTemp: fil.bedMaxTemp,
-      }, presetOptions);
+        id: matched?.id || `cv_${cv.id}_s${fil.slot}`,
+        brand: matched?.brand || fil.brand,
+        name: matched?.name || fil.name,
+        type: matched?.type || fil.type,
+        colourHex: normalizeHex(fil.colorHex || matched?.colourHex) || '#ffffff',
+        minTemp: matched?.minTemp ?? fil.minTemp,
+        maxTemp: matched?.maxTemp ?? fil.maxTemp,
+        bedMaxTemp: matched?.bedMaxTemp ?? fil.bedMaxTemp,
+      }, { ...presetOptions, dbSettings, dbMeta });
       preset.name = presetName;
       preset.filament_settings_id = [presetName];
-      preset.is_custom_defined = '1';
-      const filename = presetName.replace(/[/\\:*?"<>|]/g, '_') + '.json';
-      zip.addFile(filename, Buffer.from(JSON.stringify(preset, null, 2)));
+      const baseName = orcaPresets.sanitizePresetName(presetName);
+      zip.addFile(`filament/${baseName}.json`, Buffer.from(JSON.stringify(preset, null, 2)));
+      zip.addFile(`filament/${baseName}.info`, Buffer.from(orcaPresets.buildPresetInfo(preset)));
       slotLines.push(`  Slot ${fil.slot}: ${fil.brand} ${fil.name} (${fil.type}) — ${fil.colorHex}`);
     }
 
     const readme = [
-      'SpoolKeep OrcaSlicer Colour Export',
+      'SpoolKeep Snapmaker Orca / OrcaSlicer Colour Export',
       `Model: ${model.name}`,
       `Colour Version: ${cv.name || `v${cv.versionNumber}`}`,
       '',
-      'To use these filament presets in OrcaSlicer:',
-      '  1. Copy the .json files to your OrcaSlicer user filaments folder:',
-      '       Windows : %AppData%\\OrcaSlicer\\user\\default\\filament\\',
-      '       macOS   : ~/Library/Application Support/OrcaSlicer/user/default/filament/',
-      '       Linux   : ~/.config/OrcaSlicer/user/default/filament/',
-      '  2. Restart OrcaSlicer',
-      '  3. Assign each preset to the matching filament slot when setting up your print',
+      'Import via File -> Import -> Import Configs... (select this .zip), or copy filament/*.json + *.info to:',
+      '  Windows : %AppData%\\Snapmaker_Orca\\user\\default\\filament\\  (or user\\<account_id>\\filament\\)',
+      '  macOS   : ~/Library/Application Support/Snapmaker_Orca/user/default/filament/',
+      '  Linux   : ~/.config/Snapmaker_Orca/user/default/filament/',
+      'Then restart Snapmaker Orca and assign each preset to its slot.',
       '',
       'Slot assignments:',
       ...slotLines,
     ].join('\n');
     zip.addFile('README.txt', Buffer.from(readme));
 
-    if (model.stlFile) {
-      const stlPath = path.join(__dirname, model.stlFile);
+    if (model.stlFile?.filePath) {
+      const stlPath = path.join(__dirname, model.stlFile.filePath);
       if (await fs.pathExists(stlPath)) {
-        zip.addLocalFile(stlPath, '', path.basename(model.stlFile));
+        zip.addLocalFile(stlPath, '', model.stlFile.fileName || path.basename(stlPath));
       }
     }
 
@@ -1589,14 +1763,63 @@ app.get('/api/print-files/:id/colour-versions/:cvId/orca-export', async (req, re
   }
 });
 
-// Bulk OrcaSlicer preset export for spools. Optionally applies settings from a
-// confirmed SimplyPrint match per spool (dbPaths maps spool id -> profile path).
+// Build all Snapmaker Orca / OrcaSlicer presets as a JSON manifest for direct sync tools/plugins.
+app.get('/api/orca/presets', async (req, res) => {
+  try {
+    const spools = await spoolsStore.read();
+    const active = req.query.includeArchived === '1'
+      ? spools
+      : spools.filter(s => !s.archived);
+    const presetOptions = await getPresetOptions();
+    const presets = [];
+
+    for (const spool of active) {
+      let dbSettings;
+      let dbMeta;
+      if (spool.profileDbPath) {
+        try {
+          const prof = await profileDb.fetchProfile(spool.profileDbPath);
+          dbSettings = prof.settings;
+          dbMeta = { variant: prof.variant, printerVendor: prof.printerVendor };
+        } catch { /* ignore stale DB path */ }
+      }
+      const preset = orcaPresets.buildFilamentPreset(spool, { ...presetOptions, dbSettings, dbMeta });
+      const baseName = orcaPresets.sanitizePresetName(preset.name);
+      const jsonText = JSON.stringify(preset, null, 2);
+      const sha256 = crypto.createHash('sha256').update(jsonText).digest('hex');
+      presets.push({
+        spoolId: spool.id,
+        spoolmanId: spool.spoolmanId,
+        name: preset.name,
+        filename: `${baseName}.json`,
+        infoFilename: `${baseName}.info`,
+        settingId: preset.setting_id,
+        filamentId: preset.filament_id,
+        sha256,
+        json: preset,
+        info: orcaPresets.buildPresetInfo(preset),
+      });
+    }
+
+    res.json({
+      manifestVersion: 1,
+      generatedAt: new Date().toISOString(),
+      count: presets.length,
+      presets,
+    });
+  } catch (error) {
+    logMsg('ERROR', 'Error building Orca presets manifest', error);
+    res.status(500).json({ error: 'Failed to build presets manifest.' });
+  }
+});
+
+// Bulk Snapmaker Orca / OrcaSlicer preset export for spools.
 app.post('/api/spools/orca-export', async (req, res) => {
   try {
     const ids = Array.isArray(req.body.spoolIds) ? req.body.spoolIds : [];
     if (!ids.length) return res.status(400).json({ error: 'No spools selected.' });
 
-    const spools = await fs.readJson(DB_FILE);
+    const spools = await spoolsStore.read();
     const selected = spools.filter(s => ids.includes(s.id));
     if (!selected.length) return res.status(404).json({ error: 'No matching spools found.' });
 
@@ -1606,27 +1829,44 @@ app.post('/api/spools/orca-export', async (req, res) => {
 
     for (const spool of selected) {
       let dbSettings;
-      if (dbPaths[spool.id]) {
+      let dbMeta;
+      const profilePath = dbPaths[spool.id] || spool.profileDbPath;
+      if (profilePath) {
         try {
-          dbSettings = (await profileDb.fetchProfile(dbPaths[spool.id])).settings;
+          const prof = await profileDb.fetchProfile(profilePath);
+          dbSettings = prof.settings;
+          dbMeta = { variant: prof.variant, printerVendor: prof.printerVendor };
         } catch (err) {
           logMsg('WARNING', `Could not apply profile DB match for spool ${spool.id}`, err);
         }
       }
-      const preset = orcaPresets.buildFilamentPreset(spool, { ...presetOptions, dbSettings });
-      zip.addFile(orcaPresets.presetFileName(spool), Buffer.from(JSON.stringify(preset, null, 2)));
+      const preset = orcaPresets.buildFilamentPreset(spool, { ...presetOptions, dbSettings, dbMeta });
+      const baseName = orcaPresets.sanitizePresetName(preset.name);
+      zip.addFile(`filament/${baseName}.json`, Buffer.from(JSON.stringify(preset, null, 2)));
+      zip.addFile(`filament/${baseName}.info`, Buffer.from(orcaPresets.buildPresetInfo(preset)));
     }
 
-    // Mark them exported in the same pass rather than making the client fan out
-    // a PUT per spool.
-    let touched = false;
-    for (const spool of spools) {
-      if (ids.includes(spool.id) && !spool.exportedToOrca) {
-        spool.exportedToOrca = true;
-        touched = true;
+    zip.addFile('README.txt', Buffer.from([
+      'SpoolKeep Snapmaker Orca / OrcaSlicer Filament Export',
+      '',
+      'Option 1: File -> Import -> Import Configs... and select this .zip.',
+      'Option 2: Copy filament/*.json and filament/*.info into:',
+      '  Windows : %AppData%\\Snapmaker_Orca\\user\\default\\filament\\  (or user\\<account_id>\\filament\\)',
+      '  macOS   : ~/Library/Application Support/Snapmaker_Orca/user/default/filament/',
+      '  Linux   : ~/.config/Snapmaker_Orca/user/default/filament/',
+      'Restart Snapmaker Orca to load the profiles.',
+    ].join('\n')));
+
+    await spoolsStore.withLock(async (latestSpools, { markDirty }) => {
+      let touched = false;
+      for (const spool of latestSpools) {
+        if (ids.includes(spool.id) && !spool.exportedToOrca) {
+          spool.exportedToOrca = true;
+          touched = true;
+        }
       }
-    }
-    if (touched) await fs.writeJson(DB_FILE, spools);
+      if (touched) markDirty();
+    });
 
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', 'attachment; filename="SpoolKeep_OrcaSlicer_Profiles.zip"');
@@ -1682,7 +1922,7 @@ app.get('/api/profile-db/match', async (req, res) => {
     const differences = orcaPresets.diffAgainstDb(
       { brand, name, type, ...req.query },
       profile.settings,
-      presetOptions
+      { ...presetOptions, dbMeta: { variant: profile.variant, printerVendor: profile.printerVendor } }
     );
 
     res.json({
@@ -1815,8 +2055,10 @@ Return ONLY the raw JSON. Do not wrap in markdown code blocks.`;
     if (model.thumbnail) {
       const absThumbPath = path.join(__dirname, model.thumbnail);
       if (await fs.pathExists(absThumbPath)) {
+        const ext = path.extname(absThumbPath).toLowerCase();
+        const mimeType = ext === '.png' ? 'image/png' : (ext === '.webp' ? 'image/webp' : 'image/jpeg');
         const base64Image = (await fs.readFile(absThumbPath)).toString('base64');
-        payload.contents[0].parts.push({ inlineData: { mimeType: 'image/jpeg', data: base64Image } });
+        payload.contents[0].parts.push({ inlineData: { mimeType, data: base64Image } });
       }
     }
 
@@ -1841,16 +2083,20 @@ Return ONLY the raw JSON. Do not wrap in markdown code blocks.`;
       throw new Error('Invalid JSON format returned from Gemini.');
     }
 
-    const recommendedFilaments = parsedResult.recommendations.map((rec, index) => ({
-      slot: index + 1,
-      colorHex: rec.colorHex || '#7f8c8d',
-      matchedSpoolId: rec.spoolId || null,
-      brand: rec.brand || 'Generic',
-      type: rec.type || 'PLA',
-      name: rec.name || 'Generic Filament',
-      isGeneric: !rec.spoolId,
-      role: rec.role || ''
-    }));
+    const validSpoolIds = new Set(currentSpools.map(s => s.id));
+    const recommendedFilaments = parsedResult.recommendations.map((rec, index) => {
+      const validId = rec.spoolId && validSpoolIds.has(rec.spoolId) ? rec.spoolId : null;
+      return {
+        slot: index + 1,
+        colorHex: rec.colorHex || '#7f8c8d',
+        matchedSpoolId: validId,
+        brand: rec.brand || 'Generic',
+        type: rec.type || 'PLA',
+        name: rec.name || 'Generic Filament',
+        isGeneric: !validId,
+        role: rec.role || ''
+      };
+    });
 
     if (!model.colourVersions || model.colourVersions.length === 0) {
       model.colourVersions = [{

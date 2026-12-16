@@ -1,23 +1,33 @@
-import { X, Nfc, Check, BookOpen } from 'lucide-react';
+import { useEffect } from 'react';
+import { X, Nfc, Check, BookOpen, Link2 } from 'lucide-react';
 import { toast } from 'sonner';
 
 export default function RfidWriterModal({
   isOpen,
   onClose,
   activeNfcSpool,
+  isNfcSupported = false,
   nfcStatus,
   nfcErrorMsg,
   setNfcStatus,
   handleWriteNfc,
+  handleLinkNfcUidOnly,
   generateOpenSpoolPayload
 }) {
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !activeNfcSpool) return null;
 
   return (
-    <div className="modal-overlay">
-      <div className="modal-content" style={{ maxWidth: '480px' }}>
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal-content" style={{ maxWidth: '480px' }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2>OpenSpool RFID Writer</h2>
+          <h2>RFID / NFC Tag</h2>
           <button className="modal-close" onClick={onClose}>
             <X size={20} />
           </button>
@@ -31,58 +41,67 @@ export default function RfidWriterModal({
           </div>
 
           {nfcStatus === 'idle' && (
-            <div>
-              <h3>Write RFID Tag</h3>
-              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.5rem', fontSize: '0.85rem' }}>
-                Requires a Web NFC compatible mobile browser (Chrome on Android). Put your NFC tag near the back of your device.
+            <div style={{ width: '100%' }}>
+              <h3>{activeNfcSpool.brand} {activeNfcSpool.name}</h3>
+              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.4rem', fontSize: '0.82rem' }}>
+                {isNfcSupported
+                  ? 'Tap any tag to link its hardware UID (Spoolman v0.27 native), or write an OpenSpool JSON payload.'
+                  : 'Web NFC requires Chrome on Android. Copy the OpenSpool JSON below for external NFC writer apps.'}
               </p>
-              <button className="btn btn-primary" style={{ marginTop: '1.5rem', width: '100%' }} onClick={handleWriteNfc}>
-                Start NFC Write
-              </button>
+              {isNfcSupported && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', marginTop: '1.25rem' }}>
+                  {handleLinkNfcUidOnly && (
+                    <button className="btn btn-primary" style={{ width: '100%', justifyContent: 'center' }} onClick={handleLinkNfcUidOnly}>
+                      <Link2 size={16} /> Link Tag UID (Read-Only / Blank)
+                    </button>
+                  )}
+                  <button className="btn btn-secondary" style={{ width: '100%', justifyContent: 'center' }} onClick={handleWriteNfc}>
+                    <Nfc size={16} /> Write OpenSpool NDEF + Link UID
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
           {nfcStatus === 'scanning' && (
             <div>
               <h3 style={{ color: 'var(--md-sys-color-primary)' }}>Hold Tag to Device</h3>
-              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.5rem', fontSize: '0.85rem' }}>
-                Detecting NTAG215 or NTAG216 tags...
+              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.4rem', fontSize: '0.85rem' }}>
+                Waiting for NFC tag…
               </p>
             </div>
           )}
 
           {nfcStatus === 'writing' && (
             <div>
-              <h3 style={{ color: 'var(--md-sys-color-primary)' }}>Writing OpenSpool...</h3>
-              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.5rem', fontSize: '0.85rem' }}>
-                Writing NDEF payload...
+              <h3 style={{ color: 'var(--md-sys-color-primary)' }}>Writing OpenSpool…</h3>
+              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.4rem', fontSize: '0.85rem' }}>
+                Keep tag steady…
               </p>
             </div>
           )}
 
           {nfcStatus === 'success' && (
-            <div>
+            <div style={{ width: '100%' }}>
               <h3 style={{ color: 'var(--md-sys-color-primary)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
-                <Check size={20} /> NFC Tag Formatted!
+                <Check size={20} /> Tag Linked
               </h3>
-              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.5rem', fontSize: '0.85rem' }}>
-                Tag was written and linked to spool `{activeNfcSpool.id}`.
+              <p style={{ color: 'var(--md-sys-color-outline)', marginTop: '0.4rem', fontSize: '0.85rem' }}>
+                Linked to spool {activeNfcSpool.name} ({activeNfcSpool.id}).
               </p>
-              <button className="btn btn-secondary" style={{ marginTop: '1.5rem', width: '100%' }} onClick={onClose}>
+              <button className="btn btn-secondary" style={{ marginTop: '1.25rem', width: '100%' }} onClick={onClose}>
                 Done
               </button>
             </div>
           )}
 
           {nfcStatus === 'error' && (
-            <div>
-              <h3 style={{ color: 'var(--md-sys-color-error)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '0.5rem' }}>
-                Write Failed
-              </h3>
+            <div style={{ width: '100%' }}>
+              <h3 style={{ color: 'var(--md-sys-color-error)' }}>NFC Error</h3>
               <p style={{ color: 'var(--md-sys-color-error)', marginTop: '0.5rem', fontSize: '0.85rem', padding: '0.5rem', backgroundColor: 'var(--md-sys-color-error-container)', borderRadius: '6px' }}>
                 {nfcErrorMsg}
               </p>
-              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1.5rem' }}>
+              <div style={{ display: 'flex', gap: '0.5rem', marginTop: '1.25rem' }}>
                 <button className="btn btn-secondary" style={{ flex: 1 }} onClick={() => setNfcStatus('idle')}>
                   Retry
                 </button>
@@ -98,11 +117,8 @@ export default function RfidWriterModal({
         <div className="nfc-fallback-section">
           <span style={{ fontSize: '0.85rem', fontWeight: '700', display: 'flex', alignItems: 'center', gap: '0.4rem', color: 'var(--md-sys-color-on-background)' }}>
             <BookOpen size={14} />
-            OpenSpool Payload (MIME: application/json)
+            OpenSpool Payload (application/json)
           </span>
-          <p style={{ fontSize: '0.75rem', color: 'var(--md-sys-color-outline)', marginTop: '0.25rem' }}>
-            You can write this payload using external apps like <em>NFC Tools</em>:
-          </p>
           <pre className="code-block">
             {JSON.stringify(generateOpenSpoolPayload(activeNfcSpool), null, 2)}
           </pre>
@@ -111,7 +127,7 @@ export default function RfidWriterModal({
             style={{ width: '100%', fontSize: '0.8rem', padding: '0.5rem' }}
             onClick={() => {
               navigator.clipboard.writeText(JSON.stringify(generateOpenSpoolPayload(activeNfcSpool), null, 2));
-              toast.success('Copied to clipboard!');
+              toast.success('Copied to clipboard.');
             }}
           >
             Copy JSON Payload

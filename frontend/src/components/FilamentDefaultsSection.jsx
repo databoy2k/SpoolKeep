@@ -135,9 +135,7 @@ export default function FilamentDefaultsSection({
       <div style={SECTION}>
         <h3 style={{ fontSize: '1rem', fontWeight: '600', marginBottom: '0.25rem' }}>Filament Profile Defaults</h3>
         <p style={{ ...HINT, marginBottom: '0.75rem' }}>
-          Baseline settings written into every exported OrcaSlicer preset. Extruder and bed
-          temperatures are not listed here — those always come from the spool.
-          Only materials in your inventory are listed.
+          Temperatures always come from each spool.
         </p>
 
         {!types.length && (
@@ -285,12 +283,12 @@ export default function FilamentDefaultsSection({
           <div>
             <div style={{ fontWeight: '600', fontSize: '0.9rem' }}>SimplyPrint Profile Database</div>
             <div style={{ ...HINT, marginTop: '0.15rem' }}>
-              Cross-reference spools against{' '}
+              Match spools against{' '}
               <a href="https://github.com/SimplyPrint/slicer-profiles-db" target="_blank" rel="noopener noreferrer"
                  style={{ color: 'var(--md-sys-color-primary)', textDecoration: 'underline' }}>
                 SimplyPrint/slicer-profiles-db
-              </a>{' '}
-              and show a sync badge on the spool form. Off means no outbound requests.
+              </a>
+              .
             </div>
           </div>
           <input
