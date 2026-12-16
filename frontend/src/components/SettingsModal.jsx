@@ -267,6 +267,19 @@ export default function SettingsModal({
               </div>
               <ChevronRight size={18} style={{ flexShrink: 0, color: 'var(--md-sys-color-outline)' }} />
             </button>
+            <div style={{ marginTop: '0.6rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <a
+                href="/api/orca/plugin/spoolkeep_sync.py"
+                className="btn btn-secondary"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.8rem', textDecoration: 'none' }}
+              >
+                <Download size={14} />
+                OrcaSlicer 2.5+ Plugin (.py)
+              </a>
+              <span style={{ fontSize: '0.72rem', color: 'var(--md-sys-color-outline)' }}>
+                Install via File → Plugins → Install
+              </span>
+            </div>
           </div>
 
           {/* HueForge Export */}

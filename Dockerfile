@@ -12,6 +12,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --only=production --ignore-scripts
 COPY server.js db-store.js spoolman-api.js printer-link.js orca-presets.js profile-db.js profile-baselines.json ./
+COPY orca-plugin ./orca-plugin
 # Copy built frontend from Stage 1
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 

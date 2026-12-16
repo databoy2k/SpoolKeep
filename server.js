@@ -1763,6 +1763,29 @@ app.get('/api/print-files/:id/colour-versions/:cvId/orca-export', async (req, re
   }
 });
 
+// Serve the OrcaSlicer 2.5+ CPython plugin pre-configured with this server's URL.
+app.get('/api/orca/plugin/spoolkeep_sync.py', async (req, res) => {
+  try {
+    const pluginPath = path.join(__dirname, 'orca-plugin', 'spoolkeep_sync.py');
+    let source = await fs.readFile(pluginPath, 'utf8');
+    const proto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = req.headers['x-forwarded-host'] || req.get('host');
+    if (host) {
+      const origin = `${proto}://${host}`;
+      source = source.replace(
+        /^DEFAULT_SERVER_URL = ".*"$/m,
+        `DEFAULT_SERVER_URL = ${JSON.stringify(origin)}`
+      );
+    }
+    res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="spoolkeep_sync.py"');
+    res.send(source);
+  } catch (error) {
+    logMsg('ERROR', 'Failed to serve OrcaSlicer plugin', error);
+    res.status(500).json({ error: 'Failed to serve OrcaSlicer plugin.' });
+  }
+});
+
 // Build all Snapmaker Orca / OrcaSlicer presets as a JSON manifest for direct sync tools/plugins.
 app.get('/api/orca/presets', async (req, res) => {
   try {
